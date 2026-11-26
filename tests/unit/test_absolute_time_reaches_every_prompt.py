@@ -335,6 +335,7 @@ async def test_dialogue_prompt_carries_the_rule_and_the_clock() -> None:
     ex = SocialExecutor(llm, _directory(), seconds_per_step=3600)
     env = _environment_at(agent_ids=("a2", "a3"))
     await ex._llm_full_dialogue(  # noqa: SLF001
+        initiator_held="无", target_held="无",
         initiator=_agent("a2", "长孙无忌"), target=_agent("a3", "李世民"),
         initiator_name="长孙无忌", target_name="李世民",
         initiator_ctx={}, target_ctx={}, purpose="储位之事",
@@ -385,6 +386,7 @@ async def test_social_memory_summary_carries_the_rule_and_the_clock() -> None:
     llm = _Capture('{"fact":"f","success":true,"relation":"neutral","why":""}')
     ex = SocialExecutor(llm, _directory(), seconds_per_step=3600)
     await ex._memory_summary(  # noqa: SLF001
+        held_at_opening="无",
         agent=_agent(), other_id="a3", other_name="李世民", transcript="……", entity_changes=NO_ENTITY_CHANGE,
         purpose="约定面谈", is_initiator=True, now_step=0,
         environment=_environment_at(agent_ids=("a2", "a3")),

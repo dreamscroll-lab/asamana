@@ -124,6 +124,7 @@ async def test_social_memory_summary_knows_the_speaker_is_bound() -> None:
     llm = _Capture('{"fact":"f","success":true,"relation":"neutral","why":""}')
     ex = SocialExecutor(llm, _directory(), seconds_per_step=3600)
     await ex._memory_summary(  # noqa: SLF001
+        held_at_opening="无",
         agent=_agent(), other_id="a1", other_name="李世民", transcript="……", entity_changes=NO_ENTITY_CHANGE,
         purpose="求他放我一条生路", is_initiator=False, now_step=24,
         environment=EnvironmentSystem(),
@@ -243,6 +244,7 @@ async def test_dialogue_transcript_knows_which_speaker_is_bound() -> None:
     # interpolation slot is deleted.
     limping = BodyCondition(description="右腿有伤", since_step=0)
     await ex._llm_full_dialogue(  # noqa: SLF001
+        initiator_held="无", target_held="无",
         initiator=_agent("a1", "李世民", condition=limping),
         target=_agent("a2", "李元吉"),
         initiator_name="李世民", target_name="李元吉",
@@ -263,6 +265,7 @@ async def test_dialogue_leaves_a_free_speaker_unmarked() -> None:
     ex = SocialExecutor(llm, _directory(), seconds_per_step=3600)
     empty = {"relation": None, "about_other": [], "about_topic": []}
     await ex._llm_full_dialogue(  # noqa: SLF001
+        initiator_held="无", target_held="无",
         initiator=_agent("a1", "李世民", condition=None),
         target=_agent("a2", "李元吉", condition=None),
         initiator_name="李世民", target_name="李元吉",

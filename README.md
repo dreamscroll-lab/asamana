@@ -80,7 +80,7 @@ git clone https://github.com/dreamscroll-lab/asamana.git && cd asamana
 
 On the first run, a setup wizard offers optional API key configuration (choose a model provider and enter its keys) and lets you enable developer tools. It writes `deploy/.env`, builds the images and starts the services. Open <http://localhost:8080/>, enter a theme, review and confirm the generated world, then run it to watch the story unfold.
 
-The first start also imports two completed example worlds (宫门血色, set in the Xuanwu Gate Incident, and 第七把椅子, a mystery about uncovering traitors), so you can browse and replay them without API keys.
+The first start also imports three completed example worlds (宫门血色 and 玄武门前, both set in the Xuanwu Gate Incident, and 第七把椅子, a mystery about uncovering a traitor), so you can browse and replay them without API keys.
 
 ### With and without keys
 
@@ -90,8 +90,8 @@ Configure all required API keys or leave them all unset. With a partial set, the
 |---|---|---|
 | Browse and replay existing worlds (map, characters, relationships, narrative feed) | ✅ | ✅ |
 | Read-only developer tools (LLM call traces, audit reports, map workbench) | ✅ | ✅ |
-| Create a world | ✅ | ❌ |
-| Run, step, reset, director console | ✅ | ❌ |
+| Create a world, director mode, actor mode | ✅ | ❌ |
+| Run, step, reset | ✅ | ❌ |
 | Developer tools that call a model (prompt replay, director console, audit/tuning runs, memory recall) | ✅ | ❌ |
 
 Add or change keys at any time (this is also how you switch vendors):

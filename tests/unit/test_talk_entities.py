@@ -16,7 +16,7 @@ from agent.decision import ActionType, AgentAction
 from core.interfaces.action import ActionTarget, Ref
 from core.interfaces.entity import EntityPresence, WorldEntity, WorldEntityType
 from engine.directory import LiveWorldDirectory
-from engine.environment import EnvironmentSystem
+from engine.environment import EnvironmentSystem, MAX_SCENE_ENTITIES
 from engine.execution_processor import ExecutionProcessor
 from engine.executors.base import ActionExecutionState
 from engine.executors.registry import ActionExecutorRegistry
@@ -138,6 +138,34 @@ async def test_a_handover_the_dialogue_shows_lands_once_and_every_record_is_told
     records = [user for kind, user in router.calls if kind == "record"]
     assert len(records) == 3
     assert all("吴明把加密U盘交到了林峰手上" in user for user in records)
+    assert any("开口前我手上的东西：无" in user and "是我主动找" in user for user in records)
+    assert any("开口前我手上的东西：加密U盘" in user and "来找我谈" in user for user in records)
+
+
+@pytest.mark.asyncio
+async def test_dialogue_and_records_get_each_speakers_own_things_beyond_the_scene_limit(container) -> None:
+    env = _env(
+        _thing("letter", "密信", A), _thing("key", "钥匙", B, content="暗语"),
+        _thing("seal", "兵符", C), *(_lying(f"box-{i}", f"箱子{i}") for i in range(MAX_SCENE_ENTITIES)),
+    )
+    router = _Router(_ruling())
+    await _talk(container, router, env)
+
+    [dialogue] = [user for kind, user in router.calls if kind == "dialogue"]
+    lane_a, rest = dialogue.split("【B：吴明】")
+    lane_b, scene = rest.split("【对话目的】")
+    assert "开口前手上的东西：密信" in lane_a and "钥匙" not in lane_a
+    assert "开口前手上的东西：钥匙" in lane_b and "密信" not in lane_b
+    assert "兵符" not in lane_a + lane_b
+    assert "钥匙" not in scene and "暗语" not in dialogue
+
+    records = [user for kind, user in router.calls if kind == "record"]
+    [a] = [user for user in records if "是我主动找" in user]
+    [b] = [user for user in records if "来找我谈" in user]
+    [listener] = [user for user in records if "【我在旁边听到的对话】" in user]
+    assert "开口前我手上的东西：密信" in a and "钥匙" not in a
+    assert "开口前我手上的东西：钥匙" in b and "密信" not in b
+    assert all(name not in listener for name in ("密信", "钥匙", "开口前我手上的东西"))
 
 
 @pytest.mark.asyncio
