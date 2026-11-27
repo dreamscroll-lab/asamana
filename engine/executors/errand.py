@@ -1,7 +1,7 @@
 """Errand action executor: assigns a task to an NPC tool-body to carry out elsewhere.
 
 No LLM on this path, because there is nothing to adjudicate: an Npc has no will (it is
-"assigned", never asked), the four axes of ``ErrandOrder`` are within any body's means, and
+"assigned", never asked), and
 every failure is an objective check (busy or restrained → ``start`` rejects; unreachable →
 ``NpcRunner`` reports it; item not in the assigner's hands → rejected). Templates also can't
 leak the order into the observation, where an LLM might.
@@ -20,7 +20,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, List
 
 from core.interfaces.action import (
-    ActionResult, ActionType, AgentAction, EntityStateChange, ErrandOrder, Observed,
+    ActionResult, ActionType, AgentAction, EntityStateChange, ErrandOrder, ErrandTaskType, Observed,
 )
 from core.interfaces.directory import WorldDirectory
 from core.action_duration import action_duration_steps
@@ -32,6 +32,7 @@ from engine.narration import scene_line
 
 if TYPE_CHECKING:
     from agent.agent import Agent
+    from core.interfaces.entity import WorldEntity
     from engine.environment import EnvironmentSystem
     from engine.message_system import MessageSystem
 
@@ -47,35 +48,43 @@ _ISSUED_AT_KEY = "issued_at"
 def _render_errand(
     order: ErrandOrder, *, environment: "EnvironmentSystem", directory: WorldDirectory,
 ) -> list[str]:
-    """The only order → text conversion: reads ``ErrandOrder``'s four axes without a dispatch
-    table, resolving every id here to a name (never a bare id), then the brief.
-
-    Each clause names the place rather than "那处": clauses are spliced into different
-    sentences, where a back-reference can miss. The place-only cell is produced here too.
-    """
+    """Render each instruction in order for the sender, with no code-layer IDs."""
     lines: list[str] = []
     destination = environment.narrative_location_name(order.destination_id)
-    to_name = directory.agent_name(order.recipient_id) if order.recipient_id else ""
-    if to_name and not order.item_id and not order.message:
-        # Don't drop: the runner treats this as "see whether he's there", not a plain look.
-        lines.append(f"去看看{to_name}在不在{destination}")
-    if order.item_id:
-        item = environment.get_entity(order.item_id)
-        item_name = (item.name if item is not None else "") or "某物"
-        lines.append(
-            f"去到{destination}把{item_name}交到{to_name}手上" if to_name
-            else f"去把{item_name}放在{destination}"
-        )
-    if order.message:
-        lines.append(
-            f"到{destination}对{to_name}带一句话：「{order.message}」" if to_name
-            else f"去{destination}当众说出：「{order.message}」"
-        )
-    # All four axes empty = go take a look. That is a task, not "no instructions".
-    lines = lines or [f"前往{destination}看看"]
+    for task in order.tasks:
+        person = directory.agent_name(task.person_id) if task.person_id else ""
+        if task.type is ErrandTaskType.LOOK:
+            lines.append(f"去看看{person}在不在{destination}" if person else f"前往{destination}看看")
+        elif task.type is ErrandTaskType.DELIVER:
+            item = directory.entity_name(task.item_id)
+            lines.append(
+                f"去到{destination}把{item}交到{person}手上" if person else f"去把{item}放在{destination}"
+            )
+        elif task.type is ErrandTaskType.FETCH:
+            lines.append(f"去{destination}找地上的{task.fetch_item_name}，取到就带回来")
+        elif task.type is ErrandTaskType.RELAY:
+            lines.append(
+                f"到{destination}对{person}带一句话：「{task.message}」" if person
+                else f"去{destination}当众说出：「{task.message}」"
+            )
     if order.brief:
         lines.append(f"并交代：「{strip_end_punct(order.brief)}」")
     return lines
+
+
+def _delivery_items(
+    order: ErrandOrder, environment: "EnvironmentSystem", sender_id: str,
+) -> tuple[list["WorldEntity"], str]:
+    """Validate the entire handover before any item changes hands."""
+    items = []
+    for task in order.tasks:
+        if task.type is ErrandTaskType.DELIVER:
+            item = environment.get_entity(task.item_id)
+            if item is None or item.owner_id != sender_id:
+                name = (item.name if item else "") or "那样东西"
+                return [], f"{name}已不在手上"
+            items.append(item)
+    return items, ""
 
 
 class ErrandExecutor(ActionExecutor):
@@ -110,12 +119,8 @@ class ErrandExecutor(ActionExecutor):
             reason = f"{npc.name or '那人'}正在执行别人指派的任务"
         elif npc.condition is not None:
             reason = f"{npc.name or '那人'}此刻动弹不得"
-        elif order.item_id:
-            # Don't rely on decision-side binding alone: the handover rewrites the holder
-            # unconditionally, so an item held across town would jump into the bearer's hands.
-            item = environment.get_entity(order.item_id)
-            if item is None or item.owner_id != action.agent_id:
-                reason = f"{(item.name if item is not None else '') or '那样东西'}已不在手上"
+        else:
+            _, reason = _delivery_items(order, environment, action.agent_id)
         if reason:
             return self._unavailable(
                 action, step, reason, environment=environment,
@@ -124,11 +129,9 @@ class ErrandExecutor(ActionExecutor):
 
         # Check and occupy in one statement here, not at landing: otherwise two senders in one
         # beat both see the body free, and the loser's success memory is already written.
-        # Starts in ``_enact`` run sequentially. The only remaining False is an assigner not on
-        # solid ground.
         if not environment.assign_errand(order, requester_id=action.agent_id):
             return self._unavailable(
-                action, step, "指派失败", environment=environment,
+                action, step, f"没能把任务交代给{npc.name or '那人'}", environment=environment,
                 location_id=environment.get_body_location(action.agent_id),
             )
 
@@ -191,35 +194,24 @@ class ErrandExecutor(ActionExecutor):
                 "一时未能确定是否指派成功。"
             )))]
 
-        if order.item_id:
-            item = environment.get_entity(order.item_id)
-            if item is None or item.is_destroyed or item.owner_id != state.initiator_id:
-                environment.clear_errand(order.npc_id)
-                failed = self._unavailable(
-                    self._stub(state, step), step,
-                    f"{(item.name if item is not None else '') or '那样东西'}已不在手上",
-                    environment=environment, location_id=issued_at,
-                )
-                return [failed.extra["completed_result"]]
+        items, reason = _delivery_items(order, environment, state.initiator_id)
+        if reason:
+            environment.clear_errand(order.npc_id)
+            failed = self._unavailable(
+                self._stub(state, step), step, reason, environment=environment, location_id=issued_at,
+            )
+            return [failed.extra["completed_result"]]
+        handover = [EntityStateChange(entity_id=item.entity_id, owner_id=order.npc_id) for item in items]
+        names = "、".join(item.name or "某物" for item in items)
+        handover_clause = f"把{names}交了过去，" if items else ""
 
         doer_name = self._directory.agent_name(state.initiator_id)
         bearer = npc.name or "那人"
         errand_clause = "，".join(_render_errand(
             order, environment=environment, directory=self._directory,
         ))
-        # The item must reach the bearer now, or every carrying errand arrives empty-handed.
-        # Revalidated after earlier item-changing actions. No ``perception``: the handover is
-        # folded into the single observation below.
-        handover = [EntityStateChange(entity_id=order.item_id, owner_id=order.npc_id)] if (
-            order.item_id
-        ) else []
-
         # Three channels written separately: the observation must not contain what was ordered.
         outcome = scene_line(location, f"{doer_name}向{bearer}指派任务：{errand_clause}。")
-        item = environment.get_entity(order.item_id) if order.item_id else None
-        handover_clause = f"把{(item.name if item is not None else '') or '某物'}交了过去，" if (
-            order.item_id
-        ) else ""
         observation = scene_line(
             location,
             f"{doer_name}叫住{bearer}交代了几句，{handover_clause}{bearer}随即动身。",

@@ -128,3 +128,32 @@ async def test_world_pressure_scenario_injects_messages_and_ambient(
     assert all(p.inputs["injected_ambient"][0]["content"] == "空气中弥漫血腥味" for p in sink.phases)
     # signal present → the world-level LLM was invoked.
     assert any(c.scene == "world_pressure" for c in sink.llm_calls)
+
+
+@pytest.mark.asyncio
+async def test_action_scenario_binds_and_records_ordered_errand_tasks(container, test_config, tmp_path) -> None:
+    from tuning.phase_harness.action import run_action
+
+    providers = {scene: MockLLMProvider(fixed_response="{}") for scene in LLMScene}
+    providers[LLMScene.WORLD_BUILDING] = MockLLMProvider(fixed_response=_WORLD_RESPONSE)
+    providers[LLMScene.CAST_DESIGN] = MockLLMProvider(fixed_response=_CAST_RESPONSE)
+    container.llm_router = LLMRouter(providers)
+    world_id, _ = await run_build(container, test_config, "errand", template="changan_iso", sink=InMemoryTraceSink())
+
+    scenario = {
+        "kind": "lifecycle", "doer": "Alpha",
+        "scene": {"npcs": [{"name": "信使"}], "items": [{"name": "纸袋", "at": "$ADJACENT"}]},
+        "action": {"type": "errand", "target": "信使", "destination": "$ADJACENT", "description": "托信使取回纸袋并传话",
+                   "tasks": [{"type": "fetch", "fetch_item_name": "纸袋"},
+                             {"type": "relay", "person_id": "Beta", "message": "明日到访"}]},
+    }
+    sink = InMemoryTraceSink()
+    await run_action(container, test_config, world_id, scenario=scenario, sink=sink, trace_dir=str(tmp_path))
+    phase = next(p for p in sink.phases if p.phase == "stage.action")
+    [result] = phase.outputs["phases"]["complete"]["results"]
+    assert result["observations"]
+    assert all(observation["location_id"] and observation["text"] for observation in result["observations"])
+    [order] = result["errand_orders"]
+    fetch, relay = order["tasks"]
+    assert fetch == {"type": "fetch", "fetch_item_name": "纸袋", "item_id": "act-item-0"}
+    assert relay["type"] == "relay" and relay["message"] == "明日到访" and relay["person_id"]

@@ -589,10 +589,12 @@ export function step({
     scopeOf(r.location_id).npcs.push({
       npc_id: r.npc_id,
       public: {
+        entity_transfers: [],
         condition: r.condition,
         displaced: r.displaced ?? false,
         carrying: belongings(r.npc_id, true),
       },
+      shared: { entity_transfers: [] },
       private: { outcome: r.outcome, ongoing: r.ongoing, carrying: belongings(r.npc_id, false) },
     });
   }

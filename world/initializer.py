@@ -108,6 +108,7 @@ class WorldInitializer:
             agent = self._instantiate_agent(
                 world_id=world_id,
                 definition=definition,
+                environment=environment,
                 clock_config=clock_config,
                 casting=casting,
             )
@@ -173,6 +174,7 @@ class WorldInitializer:
         *,
         world_id: str,
         definition: AgentDefinition,
+        environment: EnvironmentSystem,
         clock_config: WorldTimeConfig = WorldTimeConfig(),
         casting: ActorCasting | None = None,
     ) -> Agent:
@@ -260,6 +262,7 @@ class WorldInitializer:
             personality=personality,
             decision_engine=DecisionEngine(
                 self._container.llm_router,
+                all_live_entities=environment.all_live_entities,
                 seconds_per_step=seconds_per_step,
                 world_start_second_of_day=world_start_second_of_day,
             ),
@@ -418,6 +421,7 @@ class WorldInitializer:
             agent = self._instantiate_agent(
                 world_id=world_id,
                 definition=definition,
+                environment=environment,
                 clock_config=clock_config,
                 casting=casting,
             )

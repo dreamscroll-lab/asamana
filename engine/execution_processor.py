@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any, Dict, List
 
 from agent.personality import ActionStatus
 from core.context import annotate_call, observe_stage
-from core.interfaces.action import KIND_AGENT, KIND_LOCATION, KIND_NPC, ActionResult, ActionType, ErrandOrder
+from core.interfaces.action import (
+    KIND_AGENT, KIND_LOCATION, KIND_NPC, ActionResult, ActionType, ErrandOrder, ErrandTaskType,
+)
 from core.interfaces.directory import WorldDirectory
 from core.interfaces.trace import Stage
 from core.logging import get_logger
@@ -346,8 +348,8 @@ class ExecutionProcessor:
                 keys.add(item.entity_id if item is not None else lookup)
         elif execution.action_type is ActionType.ERRAND:
             order = execution.extra.get("errand_order")
-            if isinstance(order, ErrandOrder) and order.item_id:
-                keys.add(order.item_id)
+            if isinstance(order, ErrandOrder):
+                keys.update(t.item_id for t in order.tasks if t.type is ErrandTaskType.DELIVER)
         return keys
 
     @staticmethod

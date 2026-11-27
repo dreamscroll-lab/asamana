@@ -38,7 +38,7 @@ from enum import Enum
 from typing import Literal
 
 from core.interfaces.action import (
-    KIND_AGENT, KIND_ITEM, KIND_LANDMARK, KIND_LOCATION, KIND_NPC, ActionTarget, ActionType, DialogueTurn, Ref,
+    KIND_AGENT, KIND_ITEM, KIND_LANDMARK, KIND_LOCATION, KIND_NPC, MAX_ERRAND_TASKS, ActionTarget, ActionType, DialogueTurn, ErrandTaskRequest, Ref,
 )
 from core.interfaces.urgency import Urgency
 from core.prompts import AFFECTION_RANGE, EMOTION_INTENSITY_RANGE, EMOTION_VALENCE_RANGE, TRUST_RANGE
@@ -222,10 +222,7 @@ class ActorAction:
     physical_recipient_id: str | None = None         # handing the thing to someone present (people)
     errand_npc_id: str | None = None                 # ERRAND: who runs it (npcs)
     errand_destination_id: str | None = None         # (places)
-    errand_item_id: str | None = None                # something in my hands (entities)
-    errand_recipient_id: str | None = None           # (people)
-    errand_announce: bool = False
-    errand_message: str = ""
+    errand_tasks: tuple[ErrandTaskRequest, ...] = ()
 
     def __post_init__(self) -> None:
         require_text(self.action_description, "action_description")
@@ -250,17 +247,16 @@ class ActorOperation(str, Enum):
 @dataclass(frozen=True)
 class ActorOperationParameters:
     destination_id: str | None = None
-    item_id: str | None = None
-    recipient_id: str | None = None
+    tasks: tuple[ErrandTaskRequest, ...] | None = None
     message: str | None = None
-    announce: bool | None = None
     anonymous: bool | None = None
 
     def __post_init__(self) -> None:
-        for name in ("destination_id", "item_id", "recipient_id"):
-            value = getattr(self, name)
-            if value is not None:
-                require_text(value, name)
+        if self.destination_id is not None:
+            require_text(self.destination_id, "destination_id")
+        if self.tasks is not None:
+            require_in_range(len(self.tasks), (1, MAX_ERRAND_TASKS), "tasks")
+
 
 
 _INTENT_TARGET_KINDS = (KIND_AGENT, KIND_LOCATION, KIND_NPC, KIND_ITEM, KIND_LANDMARK)
@@ -298,13 +294,16 @@ class ActorIntent:
                 if self.description.strip():
                     raise ValueError("A broadcast intent takes no description; its text is the message")
             allowed = {
-                ActorOperation.ERRAND: {"destination_id", "item_id", "recipient_id", "message", "announce"},
+                ActorOperation.ERRAND: {"destination_id", "tasks"},
                 ActorOperation.BROADCAST: {"message", "anonymous"},
                 ActorOperation.SEND_MESSAGE: {"anonymous"},
             }.get(self.operation, set())
-            for name in ("destination_id", "item_id", "recipient_id", "message", "announce", "anonymous"):
+            for name in ("destination_id", "tasks", "message", "anonymous"):
                 if getattr(self.parameters, name) is not None and name not in allowed:
                     raise ValueError(f"Parameter {name} does not apply to {self.operation.value}")
+
+
+ActorSummaryValue = str | bool | list[str] | list[dict[str, str | bool]]
 
 
 @dataclass(frozen=True)
@@ -322,7 +321,7 @@ class ActorDecisionSummary:
     operation: str
     target: ActionTarget
     estimated_duration_seconds: int
-    parameters: dict[str, str | bool | list[str]] = field(default_factory=dict)
+    parameters: dict[str, ActorSummaryValue] = field(default_factory=dict)
 
 
 # The ``operation`` of a decision summary that does nothing this step.

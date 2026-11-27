@@ -33,6 +33,7 @@ vi.mock("./recolorPipeline", () => ({ RECOLOR_FX: "recolor", RecolorFX: class {}
 vi.mock("./effects", async (original) => ({ ...await original<object>(), footDust: vi.fn() }));
 Object.assign(globalThis, { window: { devicePixelRatio: 2 } });
 const { TiledWorldScene } = await import("./TiledWorldScene");
+const { footDust } = await import("./effects");
 
 interface Internals {
   ready: boolean;
@@ -585,5 +586,120 @@ describe("a step plays from where the step before it ended", () => {
       at: 4, states: [who(MO, near)], actions: [did(MO, { action_type: ActionType.work, deed: Deed.work })],
     }));
     expect(internal.body.bodyChanged).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("NPC entity transfer timing", () => {
+  it("plays a physical handover before the NPC walks and transfers the same item onward", async () => {
+    const { scene, internal } = setup();
+    vi.mocked(internal.entities.beginStep).mockRestore();
+    vi.spyOn(internal.body, "playDeed").mockImplementation(() => {});
+    vi.spyOn(scene, "reface").mockImplementation(() => {});
+    vi.spyOn(internal.walker, "groundRoute").mockReturnValue([{ x: 300, y: 0 }, { x: 100, y: 0 }]);
+    const events: string[] = [];
+    vi.spyOn(internal.walker, "walkAlong").mockImplementation(async () => { events.push("walk"); });
+    vi.spyOn(internal.entities, "playEntityTransfers").mockImplementation(async (transfers) => {
+      if (transfers.length) events.push("give");
+    });
+    vi.spyOn(internal.entities, "playNpcTransfers").mockImplementation(async () => { events.push("return"); });
+    await scene.renderStep(step({
+      at: 1, states: [who(MO, far), who(SHI, near)], npcs: [mindless(WANG, far)],
+    }));
+    events.length = 0;
+    const frame = step({
+      at: 2, states: [who(MO, far), who(SHI, near)], npcs: [mindless(WANG, near)],
+      actions: [did(MO, {
+        action_type: ActionType.physical, deed: Deed.relinquish,
+        target: { acts_on: [{ kind: RefKind.item, id: "letter" }], claims: [],
+          reaches: [{ kind: RefKind.npc, id: WANG.npc_id }] },
+        affected_entity_ids: ["letter"],
+      })],
+    });
+    frame.locations.near.npcs[0].public.entity_transfers = [{
+      entity_id: "letter", name: "Letter", from_owner_id: WANG.npc_id,
+      to_owner_id: SHI.id, location_id: "near", audience: null, index: 0,
+    }];
+    await scene.renderStep(frame);
+    expect(events).toEqual(["give", "walk", "return"]);
+  });
+
+  it("releases transfers only after the NPC finishes walking", async () => {
+    const { scene, internal } = setup();
+    vi.spyOn(internal.walker, "groundRoute").mockReturnValue([{ x: 100, y: 0 }, { x: 300, y: 0 }]);
+    let arrive = () => {};
+    const walk = vi.spyOn(internal.walker, "walkAlong").mockImplementation(
+      () => new Promise<void>((resolve) => { arrive = resolve; }),
+    );
+    const transfers = vi.spyOn(internal.entities, "playNpcTransfers").mockResolvedValue(undefined);
+    await scene.renderStep(step({ at: 1, states: [], npcs: [mindless(WANG, near)] }));
+    transfers.mockClear();
+    const rendering = scene.renderStep(step({ at: 2, states: [], npcs: [mindless(WANG, far)] }));
+    await vi.waitFor(() => expect(walk).toHaveBeenCalledTimes(1));
+    expect(transfers).not.toHaveBeenCalled();
+    arrive();
+    await rendering;
+    expect(transfers).toHaveBeenCalledExactlyOnceWith([WANG.npc_id], expect.any(Function));
+  });
+});
+
+describe("shared pickup preparation", () => {
+  it.each(["character", "npc"])("walks the %s beside the item before turning and posing", async (kind) => {
+    const { scene, internal } = setup();
+    const id = kind === "character" ? MO.id : WANG.npc_id;
+    await scene.renderStep(step({ at: 1, states: kind === "character" ? [who(MO, near)] : [],
+      npcs: kind === "npc" ? [mindless(WANG, near)] : [] }));
+    const events: string[] = [];
+    vi.spyOn(internal.staging, "positionBesideEntity").mockReturnValue({ x: 300, y: 0 });
+    vi.spyOn(internal.walker, "groundRoute").mockReturnValue([{ x: 100, y: 0 }, { x: 300, y: 0 }]);
+    let arrive!: () => void;
+    vi.spyOn(internal.walker, "walkAlong").mockImplementation(() => {
+      events.push("walk");
+      return new Promise<void>((resolve) => { arrive = resolve; });
+    });
+    vi.spyOn(scene, "reface").mockImplementation(() => { events.push("face"); });
+    vi.spyOn(internal.body, "playDoerDeed").mockImplementation(() => { events.push("pose"); return null; });
+    internal.entities.entityMarkers.set("letter", { x: 320, y: 0, visible: true } as never);
+    const playback = scene.preparePickup({ entity_id: "letter", from_owner_id: null, to_owner_id: id, location_id: "near" });
+    expect(events).toEqual(["walk"]);
+    arrive();
+    await playback;
+    expect(events).toEqual(["walk", "face", "pose"]);
+    expect(internal.body.playDoerDeed).toHaveBeenCalledWith(scene.token(id), Deed.seize, true);
+  });
+
+  it("does not turn or pose after another render supersedes the approach", async () => {
+    const { scene, internal } = setup();
+    await scene.renderStep(step({ at: 1, states: [], npcs: [mindless(WANG, near)] }));
+    vi.spyOn(internal.staging, "positionBesideEntity").mockReturnValue({ x: 300, y: 0 });
+    vi.spyOn(internal.walker, "groundRoute").mockReturnValue([{ x: 100, y: 0 }, { x: 300, y: 0 }]);
+    let arrive!: () => void;
+    vi.spyOn(internal.walker, "walkAlong").mockImplementation(() => new Promise<void>((resolve) => { arrive = resolve; }));
+    const pose = vi.spyOn(internal.body, "playDoerDeed").mockReturnValue(null);
+    const face = vi.spyOn(scene, "reface").mockImplementation(() => {});
+    vi.mocked(footDust).mockClear();
+    const playback = scene.preparePickup({ entity_id: "letter", from_owner_id: null, to_owner_id: WANG.npc_id, location_id: "near" });
+    scene.renderGen += 1;
+    arrive();
+    await playback;
+    expect(face).not.toHaveBeenCalled();
+    expect(pose).not.toHaveBeenCalled();
+    expect(footDust).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a successful character pickup pose to the common transfer player", async () => {
+    const { scene, internal } = setup();
+    const pose = vi.spyOn(internal.body, "playDeed").mockImplementation(() => {});
+    const preparation = vi.spyOn(scene, "preparePickup").mockResolvedValue(undefined);
+    vi.spyOn(internal.entities, "playEntityTransfers").mockImplementation(async (transfers) => {
+      for (const transfer of transfers) await scene.preparePickup(transfer);
+    });
+    await scene.renderStep(step({ at: 1, states: [who(MO, near)] }));
+    await scene.renderStep(step({ at: 2, states: [who(MO, near)], actions: [did(MO, {
+      action_type: ActionType.physical, deed: Deed.seize,
+      target: { acts_on: [{ kind: RefKind.item, id: "letter" }], claims: [], reaches: [] }, affected_entity_ids: ["letter"],
+    })] }));
+    expect(preparation).toHaveBeenCalledExactlyOnceWith({ entity_id: "letter", from_owner_id: null, to_owner_id: MO.id, location_id: "near" });
+    expect(pose).not.toHaveBeenCalled();
   });
 });

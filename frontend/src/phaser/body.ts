@@ -15,7 +15,7 @@ import Phaser from "phaser";
 import { Phase, actedOnAgents } from "../lib/contract";
 import { hsvOf } from "../lib/dye";
 import type { Beat, Figure } from "./figures";
-import { deedBody } from "./deedPose";
+import { type DeedBody, deedBody } from "./deedPose";
 import { type FxHost, deathDissipate } from "./effects";
 import { RECOLOR_FX, RecolorFX } from "./recolorPipeline";
 import { type CharacterSet, type Dir, DIRECTIONS, POSE_NAMES, type PoseName } from "./skins";
@@ -160,22 +160,26 @@ export class BodyRig {
 
   /** Act out one action: the doer's deed, and the reaction of anyone it was aimed at. */
   playDeed(tok: AgentToken, act: Beat, tokens: Map<string, AgentToken>): void {
-    const body = deedBody(act.deed, act.shared?.succeeded ?? null);
-    if (!body) return; // nothing was adjudicated → nothing was done → draw nothing
-    // The CLOSING beat of a long act: he is no longer at it, so a held pose is shown once and
-    // let go. Re-entering it would leave him stuck in it (sustained poses have no timer) and
-    // strand a covert's shroud.
-    const done = act.phase === Phase.ongoing_complete;
-    if (body.doer === "attack") this.swing(tok);
-    else this.holdPose(tok, body.doer, body.sustained && !done);
-    this.setShroud(tok, done ? 1 : body.shroud ?? 1);
-    if (!body.target) return;
-    // The TARGET's pose is always a beat: sustained-ness describes the ACTOR's deed, not the
-    // target's reaction.
+    const body = this.playDoerDeed(tok, act.deed, act.shared?.succeeded ?? null, act.phase === Phase.ongoing_complete);
+    if (!body?.target) return;
+    // A target's reaction is a beat even when the doer's deed is sustained.
     for (const id of actedOnAgents(act.target)) {
       const vt = tokens.get(id);
       if (vt) this.holdPose(vt, body.target);
     }
+  }
+
+  /** The body's own gesture, shared by action beats and physical transfer facts. */
+  playDoerDeed(tok: AgentToken, deed: string, succeeded: boolean | null, done = false): DeedBody | null {
+    const body = deedBody(deed, succeeded);
+    if (!body) return null;
+    // The CLOSING beat of a long act: he is no longer at it, so a held pose is shown once and
+    // let go. Re-entering it would leave him stuck in it (sustained poses have no timer) and
+    // strand a covert's shroud.
+    if (body.doer === "attack") this.swing(tok);
+    else this.holdPose(tok, body.doer, body.sustained && !done);
+    this.setShroud(tok, done ? 1 : body.shroud ?? 1);
+    return body;
   }
 
   swing(tok: AgentToken): void {

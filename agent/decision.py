@@ -37,8 +37,9 @@ from core.context import (
 from core.interfaces.action import (
     KIND_ITEM,
     KIND_OBJECT,
-    ActionTarget, ActionType, AgentAction, ErrandOrder, Ref,
+    ActionTarget, ActionType, AgentAction, MAX_ERRAND_TASKS, ErrandOrder, ErrandTask, ErrandTaskRequest, ErrandTaskType, Ref,
 )
+from core.interfaces.entity import WorldEntity, takeable_item_ids_named
 from core.interfaces.actor import (
     ActorAction,
     ActorAnswerRejected,
@@ -71,7 +72,6 @@ from core.prompts import (
     render_situation_header,
     render_sub_places,
     situation_location,
-    strip_end_punct,
     urgency_label,
     vitality_line,
 )
@@ -110,6 +110,14 @@ class ActionCandidate:
     description: str
 
 
+_ERRAND_TASK_PARAMETERS: dict[ErrandTaskType, str] = {
+    ErrandTaskType.LOOK: "可填 person_index 看某人在不在",
+    ErrandTaskType.DELIVER: "item_index 必填（“眼前的东西”中自己手上的一件），可填 person_index 指定收件人，否则放在目的地",
+    ErrandTaskType.FETCH: "fetch_item_name 必填（目的地地上要取回的物品名称，≤20字）",
+    ErrandTaskType.RELAY: "先填 person_index 指定听众或 announce=true 当众说（二选一），再填必填的 message（要原样说出口的话，≤60字）",
+}
+
+
 # Static action catalog.  Behavior comes from the LLM's choice of type and
 # target, not from filtering this list at runtime.
 _ACTION_SPACE: List[ActionCandidate] = [
@@ -125,7 +133,7 @@ _ACTION_SPACE: List[ActionCandidate] = [
     # temperament, as TALK's being overheard is.
     ActionCandidate(ActionType.COVERT,       "暗中探查此处的某人某事，探听我本来无从得知的情形和情况——听清他们谈的是什么、看清他们做的是什么、看清此处发生了什么事、读到写着的是什么；须与目标同在一地，但是行迹有可能被在场的人察觉。"),
     ActionCandidate(ActionType.REST,         "暂时搁置外部事务进行休息（生理疲劳、情绪耗尽、心情低落、生命值亏损均可）；需要多个步骤，休息得越久，恢复的生命值越多"),
-    ActionCandidate(ActionType.ERRAND,       "向此处可接受任务指派的人指派任务，让他替我去一趟别处：先定他去哪，再看要不要让他带上东西、指名一个人、**替我把一句话原样说出去**（指了人就说给那人听，没指人就在那处当众说）——填了哪几样就办哪几样。他按指定内容前往目的地、交付物品、把那句话一字不改地说出口、把**眼睛看得见的**（谁在场、有什么东西、刚出了什么事）带回来；他不会打听、不会问话、不会看人脸色，更不会替我劝人、引开人、盯梢。我这一拍交代完就自由，不必等他回来"),
+    ActionCandidate(ActionType.ERRAND,       f"让此处可接受任务指派的人替我去别处，执行下列一项或多项任务（{'；'.join(task.description for task in ErrandTaskType)}）。他需要一些时间后才回来报告任务完成情况，所以我指派完任务后可以做别的事情。"),
 ]
 
 # Fixed expectation for SEND_MESSAGE: an async action can only confirm "the message went out"
@@ -179,6 +187,11 @@ _REJECTION_NOTES: dict[str, str] = {
     "move_without_destination": "MOVE 的去处要填「我可前往」里的序号，我没填，或填的序号不在这份名单上",
     "errand_without_bearer": "ERRAND 要填「此处可接受任务指派的人」里替我完成任务的人，我没填，或填的序号不在这份名单上",
     "errand_without_destination": "ERRAND 的去处要填「我可前往」里的序号，我没填，或填的序号不在这份名单上",
+    "errand_fetch_item_unresolved": "凭我给出的目的地和物品名称，无法确定要取回哪件物品",
+    "errand_tasks_invalid": f"ERRAND 要按顺序填 1 到 {MAX_ERRAND_TASKS} 项任务，每项的类型和所需参数都要明确",
+    "errand_person_unresolved": "任务里指名的人要用「我能触及的人」中的有效序号",
+    "errand_address_conflict": "每项传话都要指定一个听众，或明确选择当众说",
+    "errand_item_conflict": "同一趟指派不能重复处置同一件东西",
     "errand_item_not_in_hand": "ERRAND 让他带上的东西不在「我手上的东西」里",
     "physical_recipient_unresolvable": "要接东西的人必须是「我能触及的人」里标(在场)的人，我填的不是",
     "physical_recipient_not_held": "要交出去的东西不在「我手上的东西」里",
@@ -232,6 +245,9 @@ def _text(payload: dict, key: str) -> str:
     return raw.strip() if isinstance(raw, str) else ""
 
 
+_AllLiveEntities = Callable[[], Sequence[WorldEntity]]
+
+
 @dataclass(frozen=True)
 class _Slots:
     """Raw target-related slots plus this step's candidate lists.
@@ -254,6 +270,7 @@ class _Slots:
     npc_start: int              # the first runner's number (see ``CandidateLists.npc_start``)
     # What I'm holding: a membership set, not an indexed list (see ``_own_item_ids``).
     own_item_ids: List[str]
+    all_live_entities: _AllLiveEntities | None = None
     # Bare perceived name for each roster id (narrative layer), for text written about recipients.
     roster_names: dict[str, str] = field(default_factory=dict)
     # Filled indices that fell outside their list. IndexedRef.resolve drops them silently, so
@@ -321,8 +338,7 @@ class _Slots:
 class _Bound:
     """Binding result: the target plus any payload unique to the action type.
 
-    ``description_suffix`` is appended to action_description: by TALK (what I mean to say) and
-    by ERRAND (the brief, words with no listener). ``errand`` is used only by ERRAND — the
+    ``description_suffix`` is appended to action_description by TALK (what I mean to say). ``errand`` is used only by ERRAND — the
     errand's content (where to, what to do there) doesn't fit in target, since it isn't a
     "who does this point at" relation.
     """
@@ -488,62 +504,82 @@ def _bind_move(slots: _Slots) -> "_Bound | None":
     ))
 
 
+def _errand_tasks_from_payload(
+    raw: object, roster_ids: Sequence[str], entity_ids: Sequence[str],
+) -> tuple[ErrandTaskRequest, ...]:
+    """Translate only the slots the selected task uses. A bad named audience never becomes public."""
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_ERRAND_TASKS:
+        raise ActorAnswerRejected("errand_tasks_invalid")
+    tasks: list[ErrandTaskRequest] = []
+    for row in raw:
+        if not isinstance(row, dict):
+            raise ActorAnswerRejected("errand_tasks_invalid")
+        try:
+            kind = ErrandTaskType(row.get("type"))
+        except ValueError:
+            raise ActorAnswerRejected("errand_tasks_invalid") from None
+        person_id = ""
+        if kind is not ErrandTaskType.FETCH and "person_index" in row:
+            raw_index = row["person_index"]
+            found = IndexedRef(roster_ids).resolve([raw_index]) if isinstance(raw_index, (str, int)) else []
+            if not found:
+                raise ActorAnswerRejected("errand_person_unresolved")
+            person_id = found[0]
+        item_id = ""
+        if kind is ErrandTaskType.DELIVER:
+            raw_index = row.get("item_index")
+            found = IndexedRef(entity_ids).resolve([raw_index]) if isinstance(raw_index, (str, int)) else []
+            if not found:
+                raise ActorAnswerRejected("errand_item_not_in_hand")
+            item_id = found[0]
+        relay = kind is ErrandTaskType.RELAY
+        if relay and "announce" in row and not isinstance(row["announce"], bool):
+            raise ActorAnswerRejected("errand_address_conflict")
+        announce = relay and row.get("announce") is True
+        if relay and bool(person_id) == announce:
+            raise ActorAnswerRejected("errand_address_conflict")
+        try:
+            tasks.append(ErrandTaskRequest(
+                type=kind, person_id=person_id, item_id=item_id,
+                fetch_item_name=_text(row, "fetch_item_name") if kind is ErrandTaskType.FETCH else "",
+                message=_text(row, "message") if relay else "", announce=announce,
+            ))
+        except ValueError:
+            raise ActorAnswerRejected("errand_tasks_invalid") from None
+    return tuple(tasks)
+
+
 def _bind_errand(slots: _Slots) -> "_Bound | None":
-    """Acts on the runner: the act is "I give him an errand", so he is the object.
-
-    Never put him in ``claims``: arbitration looks claims ids up in the agents table and a miss
-    rejects the whole action; he isn't there (he has no turn to spend).
-
-    The other four slots are orthogonal axes (where to / carry what / find whom / say what), not an
-    action table; "deliver", "drop off", "pass a message" are combinations (see ``ErrandOrder``).
-    Destination alone is legal ("go and have a look").
-
-    - The item must already be in my hands. It indexes the printed entity list (as
-      ``physical_entity_index`` does); "in my hands" is a check, not a namespace. Picking something
-      someone else holds rejects the step; never quietly drop the item (his memory already says
-      "I had it sent over").
-    - "Find whom" is an addressing axis shared by item and message: filled = directed, empty = it
-      lands at the place. A message with no recipient is therefore not an error.
-    - Recipients come from the reachable roster, absent people included; whether he's there is
-      settled at execution (a "not there" report is itself narrative).
-    """
+    """Bind the trip once, then bind each task against its own namespace."""
     npc_id = slots.npc("errand_npc_index")
     if slots.grounded and npc_id is None:
         return slots.reject("errand_without_bearer")
     destination = slots.one("errand_destination_index", slots.reachable_ids)
     if slots.grounded and destination is None:
         return slots.reject("errand_without_destination")
-    item_id = slots.one("errand_item_index", slots.entity_ids)
-    if slots.grounded and slots.filled("errand_item_index") and (
-        item_id is None or item_id not in slots.own_item_ids
-    ):
-        return slots.reject("errand_item_not_in_hand")
-    recipient_id = slots.one("errand_recipient_index", slots.roster_ids)
-    message = _text(slots.payload, "errand_message")
-    # Words need a listener: a recipient hears them alone, errand_announce says them aloud. With
-    # neither, they are my instructions to the runner and become the order's ``brief``: kept in my
-    # record of the order and repeated in his report, never recited at the destination. They also
-    # fold into action_description (as TALK folds message_content), so every reader of what I did
-    # this step sees what I asked for.
-    # Don't read an empty recipient as "announce": the sender can't see who's at the destination,
-    # so an empty slot isn't evidence of "shout it to strangers". Gated only here, so
-    # ErrandOrder.message always has a real listener.
-    brief = suffix = ""
-    if message and not slots.flag("errand_announce") and not recipient_id:
-        brief, message = message, ""
-        suffix = f"（我指派任务时交代：{strip_end_punct(brief)}）"
-    order = (
-        ErrandOrder(
-            npc_id=npc_id, destination_id=destination,
-            item_id=item_id or "", recipient_id=recipient_id or "", message=message, brief=brief,
-        )
-        if npc_id and destination else None
-    )
-    return _Bound(
-        ActionTarget(acts_on=[Ref.npc(npc_id)] if npc_id else []),
-        suffix,
-        errand=order,
-    )
+    try:
+        requested = _errand_tasks_from_payload(slots.payload.get("errand_tasks"), slots.roster_ids, slots.entity_ids)
+    except ActorAnswerRejected as exc:
+        return slots.reject(exc.reason)
+    tasks: list[ErrandTask] = []
+    items: set[str] = set()
+    for task in requested:
+        item_id = task.item_id
+        if task.type is ErrandTaskType.DELIVER and item_id not in slots.own_item_ids:
+            return slots.reject("errand_item_not_in_hand")
+        if task.type is ErrandTaskType.FETCH:
+            entities = slots.all_live_entities() if slots.all_live_entities else ()
+            matches = takeable_item_ids_named(entities, task.fetch_item_name, destination or "")
+            if len(matches) != 1:
+                return slots.reject("errand_fetch_item_unresolved")
+            item_id, = matches
+        if item_id:
+            if item_id in items:
+                return slots.reject("errand_item_conflict")
+            items.add(item_id)
+        tasks.append(task.bind(item_id))
+    order = ErrandOrder(npc_id, destination, tasks=tuple(tasks)) if npc_id and destination else None
+    return _Bound(ActionTarget(acts_on=[Ref.npc(npc_id)] if npc_id else []), errand=order)
 
 
 def _bind_nothing(slots: _Slots) -> "_Bound | None":
@@ -577,8 +613,7 @@ _ACTION_FIELDS: dict[ActionType, frozenset[str]] = {
         "physical_person_index", "physical_npc_index", "physical_entity_index", "physical_recipient_index", "item_name",
     }),
     ActionType.ERRAND: frozenset({
-        "errand_npc_index", "errand_destination_index", "errand_item_index", "errand_recipient_index",
-        "errand_message", "errand_announce",
+        "errand_npc_index", "errand_destination_index", "errand_tasks",
     }),
 }
 
@@ -626,7 +661,9 @@ def candidate_lists(packet: PerceptionPacket) -> CandidateLists:
     )
 
 
-def _slots_for(payload: dict, packet: PerceptionPacket | None) -> _Slots:
+def _slots_for(
+    payload: dict, packet: PerceptionPacket | None, all_live_entities: _AllLiveEntities | None,
+) -> _Slots:
     lists = candidate_lists(packet) if packet else None
     return _Slots(
         payload=payload,
@@ -647,6 +684,7 @@ def _slots_for(payload: dict, packet: PerceptionPacket | None) -> _Slots:
         npc_start=lists.npc_start if lists else 1,
         # Sending something requires holding it (see ``_own_item_ids``).
         own_item_ids=_own_item_ids(packet) if packet else [],
+        all_live_entities=all_live_entities,
         roster_names={aid: who.name for aid, who in lists.roster} if lists else {},
     )
 
@@ -759,7 +797,9 @@ class DecisionEngine:
         *,
         seconds_per_step: int = 3600,
         world_start_second_of_day: int = 0,
+        all_live_entities: _AllLiveEntities | None = None,
     ) -> None:
+        self._all_live_entities = all_live_entities
         self._llm_router = llm_router
         self._seconds_per_step = seconds_per_step
         # Time of day at world start (injected by the world layer): "today/yesterday" in memory
@@ -907,7 +947,7 @@ class DecisionEngine:
         #                           shared by errand_npc_index and physical_npc_index.
         #   The recipient (physical_recipient_index) uses the person_candidates indices; no
         #   separate map. Errand recipient indices also use person_candidates;
-        #   errand_item_index uses a subset of item_candidates (only what I hold), so no map either.
+        #   item_index on a deliver task uses a subset of item_candidates (only what I hold), so no map either.
         action_menu = {
             str(i): (
                 c.action_type.value.upper()
@@ -949,15 +989,9 @@ class DecisionEngine:
                     LLMScene.AGENT_DECISION_MAIN,
                     list(messages),
                     temperature=0.7,
-                    # inner_monologue≤60 chars + action_description≤40 + message_content≤60 (SEND)
-                    # + expected_outcome≤30 + several index/enum fields; est. ~380 tok. The last three
-                    # may each carry a bracketed date (ABSOLUTE_TIME_RULE, ≈8 chars×3 ≈36 tok) → ~416.
-                    # Per-type extras are mutually exclusive: PHYSICAL recipient index ≈11 or
-                    # item_name≤10 chars ≈20 → ≤~436; MOVE ≤10 move_carry_indices ≈35 → ~451; SEND
-                    # message_announce + anonymous ≈16 → ~455; TALK talk_topic≤30 chars ≈50 → ~466. ERRAND is
-                    # costliest: ~416 + errand_message≤60 chars ≈90 + four index fields ≈44 +
-                    # errand_announce ≈8 → ~558.
-                    max_tokens=output_budget(558),
+                    # Common decision prose ≤130 chars + time labels/metadata ≈310 tokens.
+                    # Four relays at ≤60 chars × 1.5 + ~25 JSON/enum/index tokens per task.
+                    max_tokens=output_budget(310 + MAX_ERRAND_TASKS * 115),
                     json_mode=True,
                 )
         except Exception as exc:
@@ -1024,7 +1058,7 @@ class DecisionEngine:
         a physical act with no target...).
         """
         payload = _actor_payload(action, candidate_lists(packet))
-        slots = _slots_for(payload, packet)
+        slots = _slots_for(payload, packet, self._all_live_entities)
         selection = _select(payload, action.action_type, slots)
         if selection is None:
             raise ActorAnswerRejected(slots.rejections[-1] if slots.rejections else "unbindable")
@@ -1067,13 +1101,9 @@ class DecisionEngine:
                     )),
                 ],
                 temperature=0.2,
-                # reason ≤60 chars ≈90 + action_description ≤40 ≈60 + expected_outcome ≤30 ≈45
-                # + decision/selected_index/estimated_hours ≈9 → ~204, plus per type (exclusive):
-                # SEND_MESSAGE message_content ≤60 ≈90 + urgency ≈3 + ≤10 person indices ≈30 +
-                # announce + anonymous ≈6 → ~333; ERRAND errand_message ≤60 ≈90 + four indices ≈12
-                # + announce ≈3 → ~309; TALK talk_topic ≤30 ≈45 + indices ≈30 → ~279.
-                # SEND_MESSAGE has ≤13 fields × 5 ≈65 structure → ~398.
-                max_tokens=output_budget(398),
+                # reason ≤60 + action ≤40 + expectation ≤30 chars and metadata ≈260 tokens.
+                # Each relay adds ≤60 chars × 1.5 + ~25 JSON/enum/index tokens.
+                max_tokens=output_budget(260 + MAX_ERRAND_TASKS * 115),
                 json_mode=True,
             )
         except Exception as exc:
@@ -1129,12 +1159,13 @@ class DecisionEngine:
 
 【约束】
 - 目的只来自意图：他的关系和所知的信息只用来找做法，不用来添一个意图里没有的目的。
+- 所选行动类型、对象和任务参数必须与 action_description、expected_outcome 表达同一件事；意图和【已定下的】中已明确的内容优先，描述不得改变这些内容。
 - 意图里说明了的（行动类型、对象、要说的原话、参数等等）一律不改。【已定下的】栏原样保留，不在输出里重复。
 - 行动类型：意图指定了就用指定的；没指定，就按意图要达成的目标或方向，选最可能达成它的那种。
 - 意图里说定了的事，分量照原样：不因这一步有多长而把它扩大或缩小。
 - 要说出口的话：意图里有原话就照录；只说了要传达的意思，就照这意思写成他会说出口的话；什么都没说就不写。
 - 交谈的来意：只写意图里说了的、要谈的那件事；意图没说要谈什么，就不填。找谁谈、谁旁听、怎么听，都不是来意。
-- 只用所给的：名单上找不到的对象就留空，不猜一个相近的；不臆造他不知道的人和事。
+- 只用所给的：需要序号的对象在名单上找不到就留空，不猜一个相近的；不臆造他不知道的人和事。
 - 序号只取自对应名单，各份名单各自从 1 数起，不混用。
 - TALK 只能找标(在场)的人；SEND_MESSAGE 可以发给标(不在场)的人。
 - 拿起、使用、毁坏等等是不同的事，不能互换。指派任务时，去处必须是已定下的或意图里说明的，不替他猜。
@@ -1154,6 +1185,24 @@ class DecisionEngine:
 （urgency 取值含义：{URGENCY_SCALE_DESCRIPTION}）
 """
 
+    @staticmethod
+    def _errand_tasks_format() -> str:
+        tasks = "\n".join(
+            f"    {kind.value} {kind.description}，{_ERRAND_TASK_PARAMETERS[kind]}；"
+            for kind in ErrandTaskType
+        )
+        return f"""<按执行顺序写 1–{MAX_ERRAND_TASKS} 项，每项先填 type，再填该项参数：
+{tasks}
+    person_index 均为“我能触及的人”序号，同一件物品只指派一次。
+    格式为 JSON 数组。以下仅示意格式，序号和文字均为占位；只填实际需要的任务，不照抄示例：
+    [
+      {{"type":"look","person_index":1}},
+      {{"type":"deliver","item_index":1,"person_index":2}},
+      {{"type":"fetch","fetch_item_name":"<物品名称>"}},
+      {{"type":"relay","person_index":2,"message":"<原话>"}}
+    ]
+    当众传话时，该项改用 {{"type":"relay","announce":true,"message":"<原话>"}}，不填 person_index。>"""
+
     def _intent_output_fields(self) -> dict[str, str]:
         step_duration = self._step_duration_hint()
         return {
@@ -1171,15 +1220,12 @@ class DecisionEngine:
             "item_name": '"<PHYSICAL 的对象不在任何名单上时，写它的名称，≤10字>"',
             "errand_npc_index": '<ERRAND 执行任务的人，"此处可接受任务指派的人"中的序号>',
             "errand_destination_index": '<ERRAND 去哪，"我可前往"序号>',
-            "errand_item_index": '<ERRAND 让他带上的东西，"眼前的东西"序号，只能是"我手上的东西"里的>',
-            "errand_recipient_index": '<ERRAND 交给或说给谁，"我能触及的人"序号>',
-            "errand_announce": '<ERRAND 到了那处当众说出 errand_message 时填 true>',
+            "errand_tasks": self._errand_tasks_format(),
             "estimated_hours": f'<act 时：数字，单位小时，可带小数；这件事要做多久——意图里说了就照它；没说就按要做的事本身估：意图说定的事照它本来的长短，照第 3 档拟出的事按这一步的时长来定，持续做下去的事一般占满一步或几步。要合乎常理、和这件事相称（比如睡一觉一般是几个小时，不会是两天两夜）；每步{step_duration}，不足一步按一步算>',
             "action_description": '"<act 时：角色第一人称，写这一步做什么，≤40字>"',
             "talk_topic": '"<TALK 时，意图里说明的、要让对方一开始就知道的来意，用第三人称，比如“A找B谈关于某某事”，而不是“我要找B谈某某事”，≤30字；没说明就不填>"',
             "message_content": '"<SEND_MESSAGE 要送出的原话，第一人称对收件人说，≤60字；SEND_MESSAGE 必填。TALK 不填：交谈的话由角色当面一句句说>"',
             "anonymous": '<仅 SEND_MESSAGE：意图明确要求不让收件人知道是谁发的时填 true，否则填 false；固定参数必须原样保留。匿名只隐藏发送人的名字，跟这话有多机密、多要紧无关：定向消息旁人本来就看不到，比如「私下」「悄悄」「秘密地」「别让旁人知道」说的是保密，一般情况下实名就够了，不用匿名；广播时在场的人都听得到内容，匿名也只是让他们不知道是谁说的。如果意图里确实说了不想让收件人知道是角色自己（如「匿名」「不署名」「别让他知道是我」，比如要给不信他的人发一句假话、误导的话，又不想让对方知道是他发的），填 true>',
-            "errand_message": '"<ERRAND 他到那头要原样说出口的话，≤60字>"',
             "expected_outcome": '"<act 时：角色第一人称，这一步想带来什么，≤30字；意图里读不出就不填>"',
             "urgency": '"<SEND_MESSAGE 时：low | normal | high | critical，照上面这句原话有多急来定>"',
         }
@@ -1457,12 +1503,13 @@ class DecisionEngine:
 - 选择地点，物品，人物时可以先理解它们的描述并做出合理的选择。如果没有合理的选择，宁愿不选也不要乱选。
 
 【我被约束的】
+- 我选择的行动类型、对象和任务参数，必须与 action_description、expected_outcome 表达同一件事，参数值以描述为准。
 - 我想说话/动手的人、想去的地方、想用的东西，只能从【我所处的现实】里带#序号的名单里挑，用序号指认——没列出的，我此刻够不着。
 - “我可前往”的每一处都是一大片地方，里头还有许多具体的去处。我想去的地方若不在名单上，多半就落在某一处里头——我照各处的说明判断它最可能在哪一处（我此刻所在之地也算一处），就去那一处；若那一处正是我此刻所在之地，我已身在其中，不必移动；若我心里本没有非去不可的地方，就不必硬挑一个。
 - 交谈/暗中探查/动手（TALK/COVERT/PHYSICAL-对人）只能挑“我能触及的人”里标(在场)的；只有发送消息（SEND_MESSAGE）可以发给标(不在场)的人。
 - 动手（PHYSICAL）必须指认出下手的对象，且**只指认一个**：对“我能触及的人”里的人就填 physical_person_index，对“此处可接受任务指派的人”里的人就填 physical_npc_index（两份名单的序号连着数，人在哪份名单上就填哪一栏），对物就填 physical_entity_index，名单外的抽象之物才自填 item_name——四者填其一，一个都不填等于没动手，这一拍就白费了。
 - 唯一的例外是「把我手上的东西交出去」：这一动受动的仍是那样东西（照填 physical_entity_index），只是另可填 physical_recipient_index 指认我要交给谁——他必须是“我能触及的人”里标(在场)的。我只是把东西放下、不交给谁，就不填它。交得出去的只有“我手上的东西”那一组里的；不在我手上的，得先拿到手。比如某样东西就搁在我身边，这一拍先把它拿起来，交给某人是下一拍的事。
-- 指派任务（ERRAND）时我交代他的话——去看什么、看完回来报我、别惊动人——写进 action_description，绝不写进 errand_message：那一栏他会一字不改说出口，我的交代一旦写进去，就等于我自己把此行的目的喊了出来。
+- 指派任务（ERRAND）时我交代他的话——去看什么、看完回来报我、别惊动人——写进 action_description，绝不写进传话任务的 message：那一栏他会一字不改说出口，我的交代一旦写进去，就等于我自己把此行的目的喊了出来。
 - 如果要进行的行动涉及到人，行动一定要与下面「相关人物的关系」中描述的关系符合常识，除非有特殊情况。
 - 不要脱离我此刻的需求与目标空转，也别被与我无关的事带跑。
 - 不要重复我刚刚做完的事，也不要再做结果已经明确、再做也不会有新结果的事（不论好坏，比如对方已明确拒绝），要往前推进。
@@ -1504,15 +1551,12 @@ class DecisionEngine:
   "item_name": "<仅当 PHYSICAL 的目标不在上面两份名单里(抽象之物，如'门'、'地面')才自填名称，≤10字；能用序号就别用它；非 PHYSICAL 省略>",
   "errand_npc_index": <若我选 ERRAND：填"此处可接受任务指派的人"里那个人的序号；否则省略。**必填**——这一动就是向他指派任务，没有执行任务的人就不成立>,
   "errand_destination_index": <若我选 ERRAND：填"我可前往"里他要去的那个地方的序号(1起)；否则省略。**必填**——不去别处的任务不成立，那种事我自己伸手就够得到>,
-  "errand_item_index": <仅当我要让他带上某样东西：填"眼前的东西"里那一件的序号(1起)，**只能选"我手上的东西"那一组里的**——不能带别人手上、也带不了放在此处的东西，得先拿到手才托得出去。不带东西就省略>,
-  "errand_recipient_index": <仅当这一趟是**只限于对某个人的**：填"我能触及的人"里的序号(1起)。**这一栏决定东西和话落到哪儿**——填了就是交到那个人手上、只说给那个人听；不填就是把东西搁在那处、把话在那处当众说出。只是去看看情形则省略>,
-  "errand_announce": <仅当我要他到了那处把 errand_message *当众*广播宣告给在场的所有听时：填 true。我看不见那处有谁，所以公开是我主动选的，不是默认；只说给某个人听就省略此字段>,
+  "errand_tasks": {self._errand_tasks_format()},
   "estimated_hours": <数字，单位小时，可带小数；这件事要做多久（完成它的时长，或持续做它的时长）。照上面说的，先看这一步是{step_hint}：持续做下去的事一般占满一步或几步，取一步时长的倍数即可；本来就短促的举动照实写，不足一步按一步算。时长要合乎常理、和这件事本身相称，比如睡一觉一般是几个小时，不会是两天两夜。MOVE 由距离自动决定，填 1 即可；若选 REST，休息时长看两头——身体亏空越深(越接近垮掉)越要久，手头待办越多/越急则越短(只够缓口气)，在两者间权衡取值。>,
   "action_description": "<**act=true 时必填，任何行动都不可省**。第一人称，写我打算做什么，内容要具体完整、配得上上面定下的时长：若上面指认了对象，就落到那个人 / 地点 / 物上；若这一动只关乎我自己(无对象可指认)，就直接写我此刻要做的事。描述具体清晰，简洁明了，15-40字>",
   "talk_topic": "<仅当 TALK：我找对方谈的来意，谈话一开始对方和旁听的人就都知道；用第三人称，比如“A找B谈关于某某事”，而不是“我要找B谈某某事”；不想让他们事先知道我的来意，就省略此字段。≤30字>",
   "message_content": "<仅当 SEND_MESSAGE：我此刻要对**上面 person_indices 指认的那些收件人**(或在场众人)传达的**原话**，第一人称直接对其说，像真的在对他们传话——不是对我自己动作的描述，也不要以第三人称提到对方；20-60字。SEND_MESSAGE 必填：没有原话，这一动就作废。其他行动一律省略此字段>",
   "anonymous": <仅当 SEND_MESSAGE：我要不要隐藏自己的名字，让收到的人不知道这话是我发的；true 为匿名，false 为实名。匿名只管收到的人知不知道是我，跟这话有多机密、多要紧无关：定向消息旁人本来就看不到。比如跟信得过的人说悄悄话、说秘密，一般情况下实名就够了；广播时在场的人都听得到内容，匿名也只是让他们不知道是谁说的。只有我确实不想让收到的人知道是我（比如给不信我的人发送句假话，误导的话，而且不想让他知道是我发的），才填 true。>,
-  "errand_message": "<他到了那头**说出口**的原话。**先定听众**：填了 errand_recipient_index 就只说给那一个人听；填了 errand_announce=true 就是当众宣告。写成能照着说出口的话：第一人称，对听的人说，20-60字。这次任务是干什么的已经写在 action_description 里，不必在这儿重复。不带话就省略>",
   "expected_outcome": "<我期望这一步带来什么，10-30字>",
   "urgency": <"low"|"normal"|"high"|"critical"，仅 SEND_MESSAGE 有效；照我上面写下的原话有多急来定，对方据此判断是否中断手头事>
 }}
@@ -1562,7 +1606,7 @@ class DecisionEngine:
             return _reject("action_type_cooling_down"), "action_type_cooling_down"
         applicable = _action_fields(chosen.action_type) | _DECISION_FIELDS
         payload = {key: value for key, value in payload.items() if key in applicable}
-        slots = _slots_for(payload, packet)
+        slots = _slots_for(payload, packet, self._all_live_entities)
         selection = _select(payload, chosen.action_type, slots)
         rejection = slots.rejections[-1] if selection is None and slots.rejections else ""
         return selection, rejection
@@ -1808,8 +1852,6 @@ ACTOR_TARGET_SLOTS: tuple[ActorTargetSlot, ...] = (
     ActorTargetSlot("physical_recipient_id", "physical_recipient_index", "person"),
     ActorTargetSlot("errand_npc_id", "errand_npc_index", "npc"),
     ActorTargetSlot("errand_destination_id", "errand_destination_index", "place"),
-    ActorTargetSlot("errand_item_id", "errand_item_index", "entity"),
-    ActorTargetSlot("errand_recipient_id", "errand_recipient_index", "person"),
 )
 _KIND_REFS: dict[str, Callable[[CandidateLists], IndexedRef]] = {
     "person": lambda c: IndexedRef(c.roster_ids),
@@ -1824,9 +1866,8 @@ _ACTOR_TEXT_SLOTS: tuple[tuple[str, str], ...] = (
     ("message_content", "message_content"),
     ("talk_topic", "talk_topic"),
     ("item_name", "item_name"),
-    ("errand_message", "errand_message"),
 )
-_ACTOR_FLAG_SLOTS: tuple[str, ...] = ("message_announce", "errand_announce", "anonymous")
+_ACTOR_FLAG_SLOTS: tuple[str, ...] = ("message_announce", "anonymous")
 
 
 def _actor_payload(action: ActorAction, lists: CandidateLists) -> dict:
@@ -1853,6 +1894,27 @@ def _actor_payload(action: ActorAction, lists: CandidateLists) -> dict:
         except ValueError:
             raise ActorAnswerRejected(f"{field_name}_not_perceived") from None
         payload[key] = indices if isinstance(value, tuple) else indices[0]
+    if action.errand_tasks:
+        rows = []
+        for task in action.errand_tasks:
+            row: dict[str, str | int | bool] = {"type": task.type.value}
+            for slot, value, kind in (
+                ("person_index", task.person_id, "person"), ("item_index", task.item_id, "entity"),
+            ):
+                if value:
+                    try:
+                        row[slot] = _KIND_REFS[kind](lists).number(value)
+                    except ValueError:
+                        reason = "errand_person_unresolved" if kind == "person" else "errand_item_not_in_hand"
+                        raise ActorAnswerRejected(reason) from None
+            if task.fetch_item_name:
+                row["fetch_item_name"] = task.fetch_item_name
+            if task.message:
+                row["message"] = task.message
+            if task.announce:
+                row["announce"] = True
+            rows.append(row)
+        payload["errand_tasks"] = rows
     return payload
 
 
@@ -1874,8 +1936,6 @@ def _fixed_intent_payload(packet: PerceptionPacket, intent: ActorIntent, base: A
         payload.pop("action_description", None)
     if intent.parameters.anonymous is not None:
         payload["anonymous"] = base.anonymous
-    if intent.parameters.announce is not None:
-        payload["errand_announce"] = intent.parameters.announce
     return payload
 
 
@@ -1889,6 +1949,10 @@ def _actor_action_from_payload(payload: dict, lists: CandidateLists) -> ActorAct
     applicable = _action_fields(action_type) | _INTENT_DECISION_FIELDS
     payload = {key: value for key, value in payload.items() if key in applicable}
     fields: dict = {"action_type": action_type}
+    if action_type is ActionType.ERRAND:
+        fields["errand_tasks"] = _errand_tasks_from_payload(
+            payload.get("errand_tasks"), lists.roster_ids, lists.entity_ids,
+        )
     for field_name, key in _ACTOR_TEXT_SLOTS:
         fields[field_name] = _text(payload, key)
     for key in _ACTOR_FLAG_SLOTS:
@@ -1930,7 +1994,7 @@ def _constrained_actor_action_from_payload(
             return None
         if selected != fixed_payload["selected_index"]:
             raise ActorAnswerRejected("operation_constraint_conflict")
-    for key in ("message_content", "errand_message", "anonymous"):
+    for key in ("message_content", "anonymous"):
         if key in fixed_payload and key in payload and payload[key] != fixed_payload[key]:
             raise ActorAnswerRejected("operation_constraint_conflict")
     payload = {**fixed_payload, **payload}
@@ -1944,9 +2008,9 @@ def _constrained_actor_action_from_payload(
 def _own_item_ids(packet: PerceptionPacket) -> List[str]:
     """The things I'm holding: a membership set for the "in my hands" check, not an indexed list.
 
-    ``errand_item_index`` counts against the printed entity list (``visible_entities``); a second
-    numbering would make the displayed #3 and the parsed #3 different items. Filtered from the
-    perception packet: the cognition path has no access to the environment.
+    ``item_index`` on a delivery counts against the printed entity list (``visible_entities``); a second
+    numbering would make the displayed #3 and the parsed #3 different items. Only perception
+    supplies this set; world-state validation cannot add things the character does not hold.
     """
     return [
         e.entity_id for e in packet.spatial.visible_entities

@@ -5,7 +5,7 @@ No imports from ``agent/``, ``engine/`` or ``world/``: ``core/`` stays the depen
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields as dataclass_fields
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, List
 
@@ -13,6 +13,7 @@ from core.coerce import coerce_enum
 from core.interfaces.condition import BodyCondition
 from core.interfaces.perception import DEFAULT_ENTITY_STATE
 from core.interfaces.urgency import Urgency
+from core.validate import require_in_range, require_text
 
 
 # What a ``Ref`` may point at. ``AGENT`` and ``LOCATION`` are the world's two structural
@@ -387,93 +388,130 @@ class EntitySpawn:
     entity_id: str = ""
 
 
+MAX_ERRAND_TASKS = 4
+
+
+class ErrandTaskType(str, Enum):
+    LOOK = "look"
+    DELIVER = "deliver"
+    FETCH = "fetch"
+    RELAY = "relay"
+
+    @property
+    def description(self) -> str:
+        return {
+            self.LOOK: "查看目的地的现场情况",
+            self.DELIVER: "送物给指定的人或放在目的地",
+            self.FETCH: "取回目的地地上的物品",
+            self.RELAY: "向指定的人原样传话，或当众原样传话",
+        }[self]
+
+
+@dataclass(frozen=True)
+class ErrandTaskRequest:
+    """A task before location-based binding. Only a delivery can name an item by ID here."""
+
+    type: ErrandTaskType
+    item_id: str = ""
+    person_id: str = ""
+    fetch_item_name: str = ""
+    message: str = ""
+    announce: bool = False
+
+    def __post_init__(self) -> None:
+        if self.type is ErrandTaskType.FETCH and self.item_id:
+            raise ValueError("A fetch request names the item to find")
+        if self.type is ErrandTaskType.RELAY:
+            if bool(self.person_id) == self.announce:
+                raise ValueError("A relay request must specify exactly one audience")
+        elif self.announce:
+            raise ValueError("Only a relay request can announce a message")
+        # Both input paths share the bound task's field rules.
+        self.bind(self.item_id)
+
+    def bind(self, item_id: str) -> ErrandTask:
+        return ErrandTask(self.type, item_id=item_id, person_id=self.person_id,
+                          fetch_item_name=self.fetch_item_name, message=self.message)
+
+    def parameters(self) -> dict[str, str | bool]:
+        return {name: value for name, value in vars(self).items() if value}
+
+
+@dataclass(frozen=True)
+class ErrandTask:
+    """One instruction at the destination. The named person belongs only to this task."""
+
+    type: ErrandTaskType
+    item_id: str = ""
+    fetch_item_name: str = ""
+    person_id: str = ""
+    message: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.type, ErrandTaskType):
+            raise ValueError("Invalid errand task type")
+        if self.type is ErrandTaskType.DELIVER:
+            require_text(self.item_id, "item_id")
+        if self.type is ErrandTaskType.FETCH:
+            require_text(self.fetch_item_name, "fetch_item_name")
+            if self.person_id:
+                raise ValueError("A fetch task cannot address a person")
+        elif self.fetch_item_name:
+            raise ValueError("Only a fetch task takes a fetch item name")
+        if self.item_id and self.type not in (ErrandTaskType.DELIVER, ErrandTaskType.FETCH):
+            raise ValueError("Only item tasks take an item ID")
+        if self.type is ErrandTaskType.RELAY:
+            require_text(self.message, "message")
+        elif self.message:
+            raise ValueError("Only a relay task takes a message")
+
+
 @dataclass(frozen=True)
 class ErrandOrder:
-    """An errand assigned to an Npc: go somewhere, act there along these axes, look around, come back and report.
-
-    The capabilities aren't enumerated; they come from combining four axes. "Hand something to
-    someone", "leave something there", "carry a message", "announce publicly" and "go and look"
-    aren't five separate capabilities. They are readings of combinations of the axes below.
-    ``destination_id`` is required, so the other three axes give 2³ = 8 cells, all valid:
-
-    ======  ======  =======  ======================================
-    item    person  message  reads as
-    ======  ======  =======  ======================================
-    –       –       –        go and look
-    –       –       ✓        go and say something publicly there
-    –       ✓       –        go and see whether that person is there
-    –       ✓       ✓        carry a message to someone
-    ✓       –       –        leave the item there
-    ✓       –       ✓        leave the item and say something publicly
-    ✓       ✓       –        hand the item to someone
-    ✓       ✓       ✓        hand it to someone and tell them something
-    ======  ======  =======  ======================================
-
-    No cell may silently collapse into another. The third row is the one most easily dropped as
-    "nothing filled in": a person alone means "check whether they're there".
-
-    The axes are the world's four kinds of things: places, things, people, words. Fetching isn't
-    a fifth (the assigner can't see what's there to bind against), nor is acting on an object
-    (that takes discretion, i.e. cognition).
-
-    Don't turn this into a table of action variants: combinations explode, each needing a
-    variant, a serialization tag and a prompt slot, while the behavior is one piece of code
-    reading what's filled in.
-
-    The skeleton is fixed: go → act → look → return → report.
-
-    Landing semantics (``NpcRunner`` follows these literally, with no interpretation):
-
-    - ``destination_id`` is required: an errand acts elsewhere; right here he can reach it himself.
-    - ``recipient_id`` addresses both item and message: set, it targets that person; empty, it
-      lands on the place. If the person isn't found, item and message come back as is. Never
-      redirect to someone else: that would tell a room what was meant for one.
-    - ``item_id`` empty = carry nothing.
-    - ``message`` is the sentence delivered verbatim at the other end, any subject. It must be
-      something that can be said aloud: it lands in the listener's memory and gets embedded, so
-      an instruction for your own side ("go scout the guard posts") read out in public is
-      permanent contamination (CLAUDE.md Rule 1). It is not the errand's purpose, which is
-      ``AgentAction.action_description``.
-    - ``brief`` is not an axis: it is what the sender told the runner when handing the errand
-      over (what to watch for, what to bring back). The runner does nothing differently for it and
-      never says it at the destination; it is part of the sender's own record of the order, and
-      the runner repeats it in the report so the reply is remembered with the question it answers.
-
-    Produced by decision binding (``agent.decision``), landed by ``ErrandExecutor.start``. No
-    adjudication: an Npc has no will, and whether it's free is a rule (``ErrandExecutor``'s
-    feasibility gate).
-    """
+    """One runner, one destination, and tasks in the requester's order."""
 
     npc_id: str
     destination_id: str
-    item_id: str = ""
-    recipient_id: str = ""
-    message: str = ""
+    tasks: tuple[ErrandTask, ...] = (ErrandTask(ErrandTaskType.LOOK),)
     brief: str = ""
+
+    def __post_init__(self) -> None:
+        require_in_range(len(self.tasks), (1, MAX_ERRAND_TASKS), "tasks")
+        item_ids = [task.item_id for task in self.tasks if task.item_id]
+        if len(item_ids) != len(set(item_ids)):
+            raise ValueError("An item can appear only once in an errand")
 
 
 def errand_to_dict(order: "ErrandOrder | None") -> dict[str, object] | None:
-    """ErrandOrder → JSON-native dict (None passes through). The only serializer for snapshots and the read model."""
     if order is None:
         return None
-    return {f.name: getattr(order, f.name) for f in dataclass_fields(ErrandOrder)}
+    return {
+        "npc_id": order.npc_id, "destination_id": order.destination_id, "brief": order.brief,
+        "tasks": [
+            {"type": task.type.value, **{
+                key: value for key, value in vars(task).items() if key != "type" and value
+            }} for task in order.tasks
+        ],
+    }
 
 
 def errand_from_dict(payload: object) -> "ErrandOrder | None":
-    """dict → ErrandOrder; None, non-dicts and payloads missing ``npc_id``/``destination_id``
-    return None.
-
-    Never raises: this runs during environment restore, where one bad errand would fail the
-    whole world's restore. Unknown keys are dropped for the same reason.
-    """
-    if not isinstance(payload, dict):
+    """An unreadable order voids only that errand on restore."""
+    if not isinstance(payload, dict) or not payload.get("npc_id") or not payload.get("destination_id"):
         return None
-    if not payload.get("npc_id") or not payload.get("destination_id"):
+    try:
+        rows = payload.get("tasks")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return None
+        tasks = tuple(ErrandTask(
+            ErrandTaskType(row.get("type")), item_id=str(row.get("item_id") or ""),
+            fetch_item_name=str(row.get("fetch_item_name") or ""),
+            person_id=str(row.get("person_id") or ""), message=str(row.get("message") or ""),
+        ) for row in rows)
+        return ErrandOrder(str(payload["npc_id"]), str(payload["destination_id"]), tasks,
+                           brief=str(payload.get("brief") or ""))
+    except ValueError:
         return None
-    known = {f.name for f in dataclass_fields(ErrandOrder)}
-    return ErrandOrder(**{
-        k: ("" if v is None else str(v)) for k, v in payload.items() if k in known
-    })
 
 
 @dataclass

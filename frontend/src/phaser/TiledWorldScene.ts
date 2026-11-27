@@ -6,7 +6,7 @@ import type { ActorTarget, BroadcastSummary, MapFocus, MapSelect, NpcView, StepV
 import { type Placed, type PlacedEntity, type Scoped, indexStep } from "../lib/step";
 import { type Beat, type Figure, beatsOf, drawsVeil, figuresOf, playsBeforeWalk } from "./figures";
 import { THEME } from "../lib/theme";
-import { ActionType, type ActionTypeValue, Phase, actedOnAgents, actedOnNpcs } from "../lib/contract";
+import { ActionType, type ActionTypeValue, Deed, Phase, actedOnAgents, actedOnNpcs } from "../lib/contract";
 import { ACTION_IDENTITY } from "../lib/actionIdentity";
 import { type BodyHost, BodyRig, DEAD_ALPHA } from "./body";
 import { type EntityHost, EntityLayer } from "./entities";
@@ -37,6 +37,7 @@ import { identityOf } from "../lib/worldTable";
 import { identityColor, toHex } from "../lib/color";
 import {
   type FxHost,
+  type EntityTransfer,
   directedMessages,
   faceEntity,
   faceInteraction,
@@ -44,7 +45,7 @@ import {
   stealthVeil,
   footDust,
   localAnnounce,
-  handOff,
+  entityTransfersOf,
   physicalEffect,
 } from "./effects";
 
@@ -780,6 +781,18 @@ export class TiledWorldScene
     this.staging.layoutFixtures(entities);
   }
 
+  async preparePickup(transfer: EntityTransfer): Promise<void> {
+    const bodyId = transfer.to_owner_id;
+    const tok = bodyId ? this.token(bodyId) : undefined;
+    if (!bodyId || !tok || tok.dead) return;
+    const gen = this.renderGen;
+    const pos = this.staging.positionBesideEntity(bodyId, transfer.entity_id, transfer.location_id);
+    if (pos) await this.moveTo(bodyId, pos);
+    if (this.renderGen !== gen) return;
+    faceEntity(this, tok, [transfer.entity_id]);
+    this.body.playDoerDeed(tok, Deed.seize, true);
+  }
+
   private ensureToken(state: Figure): AgentToken {
     let tok = this.tokens.get(state.agent_id);
     if (tok) return tok;
@@ -1008,9 +1021,9 @@ export class TiledWorldScene
     const createdEntityIds = new Set<string>();
     for (const a of actions) for (const eid of a.affected_entity_ids ?? []) causedEntityIds.add(eid);
     for (const a of actions) for (const eid of a.created_entity_ids) createdEntityIds.add(eid);
-    const handedEntityIds = new Set(actions.flatMap((a) => (handOff(a) ? a.affected_entity_ids : [])));
+    const physicalTransfers = actions.flatMap(entityTransfersOf);
     const shownEntities = this.entities.beginStep(
-      entities, causedEntityIds, createdEntityIds, cut, isWholeWorld(this.viewer), handedEntityIds,
+      entities, causedEntityIds, createdEntityIds, cut, isWholeWorld(this.viewer), index.npcs, physicalTransfers,
     );
 
     // Clear corpses shown dead in a prior step, and anyone a seek carried past his death, still
@@ -1179,6 +1192,7 @@ export class TiledWorldScene
       find(act.agent_id);
       const linked = [
         ...actedOnAgents(act.target),
+        ...entityTransfersOf(act).flatMap((t) => [t.from_owner_id, t.to_owner_id]).filter((id): id is string => !!id),
         ...(act.shared?.dialogue ?? []).map((t) => t.speaker_id).filter(Boolean),
       ];
       for (const id of linked) if (ids.has(id)) union(act.agent_id, id);
@@ -1255,15 +1269,17 @@ export class TiledWorldScene
       // moves. "Done to" matters for an NPC: it has no deeds of its own, so its errand being
       // handed over is the only beat about it.
       .filter((a) => !this.focusActive() || this.isFocused(a.agent_id)
-        || [...actedOnAgents(a.target), ...actedOnNpcs(a.target)].some((id) => this.isFocused(id)))
+        || [...actedOnAgents(a.target), ...actedOnNpcs(a.target)].some((id) => this.isFocused(id))
+        || entityTransfersOf(a).some((t) => [t.from_owner_id, t.to_owner_id].some((id) => id && this.isFocused(id))))
       // Backend emission ordinal = causal order; a joint act's beats share it and keep their
       // participant order (stable sort).
       .sort((a, b) => a.seq - b.seq);
     // Beats at the place a figure left play there before the walk, the rest after it (see
     // playsBeforeWalk). Not on a cut: the map isn't where this step began, so there is no
-    // "before" to play them in.
+    // "before" to play them in. A handover feeding an NPC's next transfer precedes its walk.
     const before = cut ? [] : acts.flatMap((a, i) =>
-      playsBeforeWalk(a, stateById.get(a.agent_id)?.location_id ?? "") ? [i] : []);
+      playsBeforeWalk(a, stateById.get(a.agent_id)?.location_id ?? "")
+        || this.entities.precedesNpcTransfers(entityTransfersOf(a)) ? [i] : []);
     const after = acts.flatMap((_, i) => (before.includes(i) ? [] : [i]));
     // For each withheld agent/entity, the index of the last beat involving it; afterBeat lands
     // the change as that beat ends, so the cause always plays first.
@@ -1376,9 +1392,12 @@ export class TiledWorldScene
           );
           continue;
         }
-        this.faceSubject(tok, act);
-        // The body acts for every kind of action — one table over the deed (deedPose.ts).
-        this.body.playDeed(tok, act, this.tokens);
+        const transfers = entityTransfersOf(act);
+        // Ground pickups pose only after the common transfer player has approached the item.
+        if (!transfers.some((t) => !t.from_owner_id && t.to_owner_id === act.agent_id)) {
+          this.faceSubject(tok, act);
+          this.body.playDeed(tok, act, this.tokens);
+        }
         if (act.action_type === ActionType.talk) {
           // No connector line: facing, the talk pose and alternating bubbles already say it.
           // An overhearer only turns to watch — a bubble or talk pose would make him a party to it.
@@ -1399,6 +1418,9 @@ export class TiledWorldScene
           continue;
         }
         // Non-talk: transient effect, then the intent caption, then the persistent result chip.
+        const transferPlayback = act.action_type === ActionType.physical
+          ? this.entities.playEntityTransfers(transfers, () => this.renderGen === gen)
+          : Promise.resolve();
         if (act.action_type === ActionType.physical) physicalEffect(this, tok, act);
         // Covert: a shadow closes in around him (red if spotted) — about the doer, since COVERT has
         // no structured target. See drawsVeil for which beats.
@@ -1411,6 +1433,8 @@ export class TiledWorldScene
         } else {
           await this.hud.playActionCaption(tok, act, chipOf(act.action_type) ?? "•", gen);
         }
+        await transferPlayback;
+        if (this.renderGen !== gen) return false;
         // send_message fires after the caption: arcs to named recipients, else a local announcement.
         // Awaited, unlike other effects: nothing after it covers its flight, so the next
         // clearEphemeral would delete the letter mid-air.
@@ -1440,6 +1464,8 @@ export class TiledWorldScene
     if (this.renderGen !== gen) return;
     // Exactly when movement lands: earlier, the note hangs over last beat's room; later, it
     // waits behind dialogue and deeds.
+    await this.entities.playNpcTransfers(group.agentIds, () => this.renderGen === gen);
+    if (this.renderGen !== gen) return;
     this.noteNpcOutcomes(group.agentIds);
     if (before.length === 0 && !(await stagger())) return;
     await playBeats(after);
@@ -1505,8 +1531,8 @@ export class TiledWorldScene
     }
     this.walker.clearTransit(state.agent_id);
     if (!pos) return Promise.resolve();
-    this.killTweens(tok.container);
     if (!this.placed.has(state.agent_id)) {
+      this.killTweens(tok.container);
       tok.container.setPosition(pos.x, pos.y); // first sighting: snap, don't fly from (0,0)
       this.placed.add(state.agent_id);
       return Promise.resolve();
@@ -1514,6 +1540,7 @@ export class TiledWorldScene
     // Displaced by the director, not walked: a cut. Don't route him on foot — that would show a
     // teleport as a stroll through the palace and tell a story that isn't true.
     if (state.displaced) {
+      this.killTweens(tok.container);
       this.pockets.close(state.agent_id);
       // A puff at each end, as a walk leaves; otherwise the cut looks like a dropped frame.
       const leftFrom = { x: tok.container.x, y: tok.container.y };
@@ -1525,12 +1552,20 @@ export class TiledWorldScene
       if (this.focus.agents.includes(state.agent_id)) this.camera.cut();
       return Promise.resolve();
     }
+    return this.moveTo(state.agent_id, pos);
+  }
+
+  private moveTo(bodyId: string, pos: { x: number; y: number }): Promise<void> {
+    const tok = this.token(bodyId);
+    if (!tok || tok.dead) return Promise.resolve();
+    this.killTweens(tok.container);
     const from = { x: tok.container.x, y: tok.container.y };
+    if (from.x === pos.x && from.y === pos.y) return Promise.resolve();
     // A shuffle within his room is tweened straight (see WALK_ROUTE_MIN_PX).
     if (Phaser.Math.Distance.Between(from.x, from.y, pos.x, pos.y) < WALK_ROUTE_MIN_PX) {
       return this.tweenP({ targets: tok.container, x: pos.x, y: pos.y, duration: 500, ease: "Sine.easeInOut" });
     }
-    this.pockets.close(state.agent_id);
+    this.pockets.close(bodyId);
     const route = this.walker.groundRoute(from, pos);
     if (!route) {
       // No route: place him as a cut. Don't slide him through the wall instead.
@@ -1538,7 +1573,10 @@ export class TiledWorldScene
       return Promise.resolve();
     }
     footDust(this, from.x, from.y + 8);
-    return this.walker.walkAlong(tok, route).then(() => footDust(this, pos.x, pos.y + 8));
+    const gen = this.renderGen;
+    return this.walker.walkAlong(tok, route).then(() => {
+      if (this.renderGen === gen) footDust(this, pos.x, pos.y + 8);
+    });
   }
 
   /**

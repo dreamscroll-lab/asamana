@@ -8,6 +8,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { Figure } from "./figures";
 import type { Room } from "./worldMap";
+import type { AgentToken } from "./types";
+import type { PlacedEntity } from "../lib/step";
 
 vi.mock("phaser", () => ({ default: {
   Math: {
@@ -80,5 +82,40 @@ describe("assignSlots", () => {
     } finally {
       hall.stand = own;
     }
+  });
+});
+
+describe("pickup standing position", () => {
+  it.each(["character", "npc"])("seats a %s beside the item using the fixture adjacency rule", (id) => {
+    const slots = new Map();
+    const entity: PlacedEntity = { name: "Letter", entity_type: "item", state: "sealed", description: "",
+      is_public: true, created_step: 0, content: "", private: { content: "" }, presence: "at_location", presence_ref: "hall" };
+    const entities = { letter: entity };
+    const staging = new Staging(
+      { map: { rooms: new Map([["hall", hall]]), iso, tileW: 2, tileH: 1 } as never,
+        token: () => undefined, gone: () => false },
+      { entitySlotOf: slots, effectiveEntities: () => entities } as never,
+    );
+    staging.layoutRooms([figure(id)], [], entities);
+    const item = slots.get("letter");
+    const pos = staging.positionBesideEntity(id, "letter", "hall")!;
+    expect(pos).toEqual({ x: 5.5, y: 9.5 });
+    expect(Math.hypot(pos.x - item.x, pos.y - item.y)).toBeLessThanOrEqual(Math.hypot(1, 0.5) * 1.05);
+    expect(staging.positionBesideEntity(id, "letter", "elsewhere")).toBeNull();
+    entities.letter = { ...entity, presence: "held", presence_ref: id };
+    expect(staging.positionBesideEntity(id, "letter", "hall")).toBeNull();
+  });
+
+  it("does not choose another body's standing cell", () => {
+    const slots = new Map();
+    const entity = { presence: "at_location", presence_ref: "hall" } as PlacedEntity;
+    const other = { locationId: "hall", container: { x: 5.5, y: 9.5 } } as AgentToken;
+    const staging = new Staging(
+      { map: { rooms: new Map([["hall", hall]]), iso, tileW: 2, tileH: 1 } as never,
+        token: (id) => id === "other" ? other : undefined, gone: () => false },
+      { entitySlotOf: slots, effectiveEntities: () => ({ letter: entity }) } as never,
+    );
+    staging.layoutRooms([figure("taker"), figure("other")], [], { letter: entity });
+    expect(staging.positionBesideEntity("taker", "letter", "hall")).toEqual({ x: 4.5, y: 9.5 });
   });
 });

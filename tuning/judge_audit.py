@@ -46,6 +46,7 @@ from tuning.audit_metrics import (
 from tuning.audit_reconstruct import (
     _DISCARDED_VERDICTS,
     _TARGET_SLOTS,
+    _errand_task_indices,
     AgentStepView,
     StageCall,
     WorldAuditView,
@@ -665,6 +666,13 @@ def _index_gloss(c: StageCall) -> list[str]:
         for idx in (raw if isinstance(raw, list) else ([] if raw is None else [raw])):
             if name := _menu_lookup(c.extra.get(menu_key), idx):
                 pairs.append(f"{slot} #{idx} = {name}")
+    tasks = out.get("errand_tasks")
+    for position, task in enumerate(tasks if isinstance(tasks, list) else [], start=1):
+        if isinstance(task, dict):
+            for slot, menu_key, _field in _errand_task_indices(task):
+                idx = task.get(slot)
+                if name := _menu_lookup(c.extra.get(menu_key), idx):
+                    pairs.append(f"任务{position}.{slot} #{idx} = {name}")
     # A change's entity (WORK, a conversation's things) points into the things that call declared;
     # 0 is a thing made on the spot.
     if c.extra.get("item_candidates") is not None:

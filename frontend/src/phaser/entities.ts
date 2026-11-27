@@ -10,8 +10,9 @@
 
 import Phaser from "phaser";
 
-import type { PlacedEntity } from "../lib/step";
-import { type FxHost, ITEM_GOLD, flyThing } from "./effects";
+import type { NpcView } from "../types";
+import type { Placed, PlacedEntity } from "../lib/step";
+import { type EntityTransfer, type FxHost, ITEM_GOLD, flyThing, flyThingBetween, seizeEffect } from "./effects";
 import { inkOn } from "./hud";
 import { mix, shade } from "../lib/color";
 import { type CarriedItem, FONT, TEXT_RES, drawPlate } from "./types";
@@ -24,6 +25,11 @@ const STONE_CAP = 0x9aa2b6;     // cap: lightest, it catches the most sky
 const STONE_EDGE = 0x2b2f3a;
 const LANDMARK_ACCENT = 0x8f9bb0;
 const HALO_FLASH = 0.5;         // one-shot peak when a landmark's state changes
+
+function sameTransfer(a: EntityTransfer, b: EntityTransfer): boolean {
+  return a.entity_id === b.entity_id && a.from_owner_id === b.from_owner_id
+    && a.to_owner_id === b.to_owner_id && a.location_id === b.location_id;
+}
 
 /**
  * Did anything the map DRAWS about this thing change? Only the fields markers read: a change
@@ -46,6 +52,8 @@ function entityChanged(prev: PlacedEntity | undefined, next: PlacedEntity | unde
  */
 export interface EntityHost extends FxHost {
   readonly map: WorldMap;
+  /** Approach the ground item, face it and perform the receiving body's pickup gesture. */
+  preparePickup(transfer: EntityTransfer): Promise<void>;
   /** Deal this step's things onto the ground their rooms can spare. */
   layoutFixtures(entities: Record<string, PlacedEntity>): void;
   /** Announce a change where it happened: a thing wrecked, a state turned. */
@@ -88,9 +96,11 @@ export class EntityLayer {
   private caused: Set<string> = new Set();
   // Whether the step in hand is the whole world (see lib/viewer isWholeWorld).
   private wholeWorld = true;
-  // Things a deed this step hands between people: that deed flies them (handOff), so the change
-  // of holder must not fly them again.
-  private handed: ReadonlySet<string> = new Set();
+  private npcTransfers = new Map<string, EntityTransfer[]>();
+  private pendingTransfers: EntityTransfer[] = [];
+  private transferGeneration = 0;
+  private transferBefore = new Map<string, PlacedEntity | undefined>();
+  private transferred = new Set<string>();
 
   /** Which things are still holding a change back; read by the beat scheduler. */
   get withheld(): ReadonlySet<string> {
@@ -106,10 +116,39 @@ export class EntityLayer {
    */
   beginStep(
     entities: Record<string, PlacedEntity>, causedIds: Set<string>, createdIds: Set<string>,
-    cut: boolean, wholeWorld = true, handedIds: ReadonlySet<string> = new Set(),
+    cut: boolean, wholeWorld = true, npcs: readonly Placed<NpcView>[] = [],
+    physicalTransfers: readonly EntityTransfer[] = [],
   ): Record<string, PlacedEntity> {
     this.stepEntities = entities;
-    this.handed = handedIds;
+    this.transferGeneration++;
+    this.npcTransfers = new Map();
+    this.transferBefore.clear();
+    const transferLists = npcs.map((npc) => ({
+      npc,
+      transfers: [...npc.public.entity_transfers, ...npc.shared.entity_transfers]
+        .sort((a, b) => a.index - b.index),
+    }));
+    this.transferred = new Set([
+      ...physicalTransfers, ...transferLists.flatMap(({ transfers }) => transfers),
+    ].map((t) => t.entity_id));
+    if (!cut) for (const { npc, transfers } of transferLists) {
+      const pending = transfers.filter((t) => t.location_id === npc.location_id
+        && !physicalTransfers.some((physical) => sameTransfer(physical, t)));
+      if (pending.length) this.npcTransfers.set(npc.npc_id, pending);
+    }
+    this.pendingTransfers = cut ? [] : [...physicalTransfers, ...[...this.npcTransfers.values()].flat()];
+    for (const first of this.pendingTransfers) {
+      if (this.transferBefore.has(first.entity_id)) continue;
+      // Endpoint facts reconstruct placement, never a hidden item's contents or existence.
+      const previous = this.lastEntityStates[first.entity_id];
+      const visible = previous ?? entities[first.entity_id];
+      const knownBefore = visible && (visible.is_public !== false
+        || (previous?.presence === "held" && previous.presence_ref === first.from_owner_id));
+      this.transferBefore.set(first.entity_id, knownBefore ? {
+        ...visible, presence: first.from_owner_id ? "held" : "at_location",
+        presence_ref: first.from_owner_id ?? first.location_id,
+      } : undefined);
+    }
     this.cut = cut;
     this.caused = causedIds;
     this.wholeWorld = wholeWorld;
@@ -137,7 +176,16 @@ export class EntityLayer {
 
   /** Land every change whose causing beat never played (focus-gated out, say). */
   revealWithheld(): void {
+    const pendingTransfers = this.transferBefore.size > 0;
+    const withheld = this.withheldEntities.size > 0;
+    this.transferBefore.clear();
+    this.npcTransfers.clear();
+    this.pendingTransfers = [];
     this.revealEntities([...this.withheldEntities], new Set());
+    if (pendingTransfers && !withheld) {
+      this.host.layoutFixtures(this.stepEntities);
+      this.applyEntities(this.stepEntities);
+    }
   }
 
   // Float the loss and remove the marker: the one place the instant path, the deferred path
@@ -163,14 +211,84 @@ export class EntityLayer {
    * a change is just handing over a map with one more truth in it.
    */
   effectiveEntities(): Record<string, PlacedEntity> {
-    if (!this.withheldEntities.size) return this.stepEntities;
+    if (!this.withheldEntities.size && !this.transferBefore.size) return this.stepEntities;
     const out = { ...this.stepEntities };
     for (const eid of this.withheldEntities) {
       const shown = this.lastEntityStates[eid];
       if (shown) out[eid] = shown;
       else delete out[eid];
     }
+    for (const [eid, shown] of this.transferBefore) {
+      if (shown) out[eid] = shown;
+      else delete out[eid];
+    }
     return out;
+  }
+
+  private async animateEntityTransfer(t: EntityTransfer): Promise<void> {
+    const from = t.from_owner_id ? this.host.token(t.from_owner_id) : undefined;
+    const to = t.to_owner_id ? this.host.token(t.to_owner_id) : undefined;
+    const ground = !t.from_owner_id
+      ? this.entityMarkers.get(t.entity_id) ?? this.entitySlotOf.get(t.entity_id)
+        ?? this.host.map.rooms.get(t.location_id)
+      : this.host.map.rooms.get(t.location_id);
+    const groundPoint = ground && ("sx" in ground ? { x: ground.sx, y: ground.sy } : ground);
+    if (from && to) await flyThing(this.host, from, to);
+    else if (!t.from_owner_id && groundPoint && to) {
+      await seizeEffect(this.host, groundPoint, to);
+    } else if (!t.to_owner_id && from && groundPoint) {
+      await flyThingBetween(this.host, from.container, groundPoint);
+    }
+  }
+
+  async playEntityTransfers(transfers: readonly EntityTransfer[], current: () => boolean): Promise<void> {
+    const generation = this.transferGeneration;
+    for (const t of transfers) {
+      if (!current() || generation !== this.transferGeneration) return;
+      const index = this.pendingTransfers.findIndex((pending) => sameTransfer(pending, t));
+      if (index < 0) continue;
+      const pending = this.pendingTransfers[index];
+      if (!t.from_owner_id && t.to_owner_id) {
+        await this.host.preparePickup(t);
+        if (!current() || generation !== this.transferGeneration) return;
+      }
+      await this.animateEntityTransfer(t);
+      if (!current() || generation !== this.transferGeneration) return;
+      const remainingIndex = this.pendingTransfers.indexOf(pending);
+      if (remainingIndex < 0) continue;
+      this.pendingTransfers.splice(remainingIndex, 1);
+      if (this.pendingTransfers.some((pending) => pending.entity_id === t.entity_id)
+        || this.withheldEntities.has(t.entity_id)) {
+        const reported = this.stepEntities[t.entity_id];
+        const visible = this.lastEntityStates[t.entity_id] ?? reported;
+        const knownAfter = reported && (reported.is_public !== false
+          || (reported.presence === "held" && reported.presence_ref === t.to_owner_id));
+        this.transferBefore.set(t.entity_id, knownAfter ? {
+          ...visible, presence: t.to_owner_id ? "held" : "at_location",
+          presence_ref: t.to_owner_id ?? t.location_id,
+        } : undefined);
+      } else {
+        this.transferBefore.delete(t.entity_id);
+      }
+      const shown = this.effectiveEntities();
+      this.host.layoutFixtures(shown);
+      this.applyEntities(shown);
+    }
+  }
+
+  precedesNpcTransfers(transfers: readonly EntityTransfer[]): boolean {
+    return transfers.some((transfer) => [...this.npcTransfers.values()].some((pending) =>
+      pending.some((next) => next.entity_id === transfer.entity_id
+        && next.from_owner_id === transfer.to_owner_id)));
+  }
+
+  async playNpcTransfers(npcIds: readonly string[], current: () => boolean): Promise<void> {
+    const queue = this.npcTransfers;
+    for (const npcId of npcIds) {
+      await this.playEntityTransfers(queue.get(npcId) ?? [], current);
+      if (!current() || queue !== this.npcTransfers) return;
+      queue.delete(npcId);
+    }
   }
 
   /**
@@ -187,6 +305,7 @@ export class EntityLayer {
     let any = false;
     for (const eid of eids) {
       if (!this.withheldEntities.delete(eid)) continue;
+      if (!this.pendingTransfers.some((pending) => pending.entity_id === eid)) this.transferBefore.delete(eid);
       any = true;
       // A later deed may change a new item again; its final placement cannot reconstruct
       // the creation scene. Reveal it quietly rather than attribute birth to that later deed.
@@ -211,7 +330,7 @@ export class EntityLayer {
     // thing a deed names is mourned; the rest just leave the view.
     for (const [eid, e] of Object.entries(this.lastEntityStates)) {
       if (eid in entities) continue;
-      if (this.cut || (!this.wholeWorld && !this.caused.has(eid))) {
+      if (this.cut || this.transferred.has(eid) || (!this.wholeWorld && !this.caused.has(eid))) {
         this.entityMarkers.get(eid)?.destroy();
         this.entityMarkers.delete(eid);
       } else {
@@ -225,15 +344,17 @@ export class EntityLayer {
         this.entityMarkers.get(eid)?.destroy();
         this.entityMarkers.delete(eid);
         const holderId = e.presence_ref;
-        // A change of holder no hand-off deed this step accounts for flies here, so the thing
-        // doesn't just blink between pockets. A hand-off deed flies its own things: only
-        // it can, since the view may not show the thing in its new hands. Fire and forget: a
-        // step that ends first just cuts it.
+        // Snapshot-only changes have no causing beat, so they enter the same player immediately.
         const wasHeldBy = prevOf(eid)?.presence === "held" ? prevOf(eid)?.presence_ref : "";
-        if (holderId && wasHeldBy && wasHeldBy !== holderId && !this.handed.has(eid)) {
-          const from = this.host.token(wasHeldBy);
-          const to = this.host.token(holderId);
-          if (from && to) void flyThing(this.host, from, to);
+        if (holderId && wasHeldBy && wasHeldBy !== holderId && !this.transferred.has(eid) && !this.cut) {
+          const transfer: EntityTransfer = {
+            entity_id: eid, from_owner_id: wasHeldBy, to_owner_id: holderId,
+            location_id: this.host.token(holderId)?.locationId ?? "",
+          };
+          const generation = this.transferGeneration;
+          this.transferred.add(eid);
+          this.pendingTransfers.push(transfer);
+          void this.playEntityTransfers([transfer], () => generation === this.transferGeneration);
         }
         if (holderId) {
           this.carriedBy.set(holderId, [

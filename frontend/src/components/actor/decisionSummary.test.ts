@@ -83,9 +83,19 @@ describe("describeDecisionSummary", () => {
     const text = describeDecisionSummary(decisionSummary({ operation: "move", target: target([{ kind: "location", id: "gate" }], [C]) }), briefing);
     expect(text.details).toEqual(["目的地：玄武门", "强行带走：李元吉"]);
   });
-  it("shows an errand's order without leaking ids", () => {
+  it("shows a historical flat errand without leaking ids", () => {
     const text = describeDecisionSummary(decisionSummary({ operation: "errand", target: NONE, parameters: { destination_id: "gate", item_id: "unknown", recipient_id: "b" } }), briefing);
     expect(text.details).toEqual(["目的地：玄武门", "携带物品：某物", "接收：李建成"]);
+  });
+  it("shows each task in order with its own item, person and message", () => {
+    const text = describeDecisionSummary(decisionSummary({ operation: "errand", target: NONE,
+      parameters: { destination_id: "gate", tasks: [
+        { type: "deliver", item_id: "unknown", person_id: "b" },
+        { type: "fetch", fetch_item_name: "钥匙" },
+        { type: "relay", person_id: "c", message: "请留步" },
+        { type: "look", person_id: "b" },
+      ] } }), briefing);
+    expect(text.details).toEqual(["目的地：玄武门", { tasks: ["把某物交给李建成", "取回钥匙", "向李元吉传话：「请留步」", "查看李建成是否在场"] }]);
   });
   it("names a thing off every list by its own name only", () => {
     const text = describeDecisionSummary(decisionSummary({ operation: "physical", target: target([{ kind: "object", id: "门闩" }]), parameters: { item_name: "门闩" } }), briefing);

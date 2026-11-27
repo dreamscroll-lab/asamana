@@ -1,17 +1,10 @@
 """Npc errand runner: how a body with no cognition carries an errand through step by step.
 
-There is no LLM here, and there must not be one: the module is deterministic and exercises no
-discretion. Feasibility was already ruled on by ``ErrandExecutor`` on the assignment tick. Adding
-judgment here (changing its mind, picking another route) turns it into a cheap Agent, which
-defeats the reason this tier exists (CLAUDE.md §5).
-
-Every errand has the same fixed skeleton:
-
-    go somewhere → gather what it sees → act on the four axes → return → report to whoever sent it
-
-Gathering and reporting are part of every errand. The middle reads the four axes of
-``ErrandOrder`` (where / what to carry / whom to find / what to say); there is no dispatch table,
-because what it can do comes from combining the axes, not from a list.
+The runner follows the order deterministically. It observes the destination, carries out its tasks
+in order, then returns to report. Item placement and the recipient's presence
+can change during travel, so each handover is checked where it happens.
+Don't add subjective adjudication here: NPCs carry out assigned instructions without cognition;
+subjective choices belong to agents.
 
 It is a runtime phase, not part of ErrandExecutor: that executor ends on the assignment tick,
 while the trip takes several more (full argument in the ``engine.executors.errand`` docstring).
@@ -26,8 +19,9 @@ import uuid
 from textwrap import indent
 from typing import TYPE_CHECKING
 
-from core.interfaces.action import EntityStateChange, ErrandOrder
+from core.interfaces.action import EntityStateChange, ErrandOrder, ErrandTask, ErrandTaskType
 from core.interfaces.directory import WorldDirectory
+from core.interfaces.entity import ActiveErrand, takeable_item_ids_named
 from core.interfaces.message import ERRAND_REPORT_SOURCE, Message
 from core.interfaces.urgency import Urgency
 from core.logging import get_logger
@@ -35,7 +29,6 @@ from core.prompts import SituationVoice, render_location, strip_end_punct
 from engine.environment import IN_TRANSIT, UNPLACED
 from engine.narration import scene_line
 from engine.scene import SceneVisibility, assemble_scene_context, situation_for
-from core.interfaces.entity import ActiveErrand
 
 if TYPE_CHECKING:
     from agent.agent import Agent
@@ -115,26 +108,24 @@ class NpcRunner:
         if errand.assigned_step == step:
             return
 
-        dest = errand.order.destination_id if errand.outbound else errand.origin_id
+        travel_target_id = errand.order.destination_id if errand.outbound else errand.origin_id
         here = self._environment.get_body_location(npc.npc_id)
-        if here != dest:
-            if not self._travel(npc, errand, here, dest, step):
+        if here != travel_target_id:
+            if not self._travel(npc, errand, here, travel_target_id, step):
                 # Turn back and report; don't cancel silently: the sender remembers "I sent him",
                 # and a wasted trip still needs a reply.
-                where = self._environment.narrative_location_name(dest)
-                errand.done = errand.done + (f"到不了{where}。",)
+                where = self._environment.narrative_location_name(travel_target_id)
+                travel_failure = f"到不了{where}。"
+                if travel_failure not in errand.done:
+                    errand.done += (travel_failure,)
                 if not errand.outbound:
-                    await self._report(npc, errand, step)
-                    self._environment.note_npc_outcome(
-                        npc.npc_id, f"回不去{where}，直接在这里回话了", ongoing=False,
-                    )
-                    self._environment.clear_errand(npc.npc_id)
+                    await self._finish(npc, errand, step)
                     return
                 errand.outbound = False
                 self._environment.note_npc_outcome(npc.npc_id, f"去不了{where}", ongoing=False)
                 return
             here = self._environment.get_body_location(npc.npc_id)
-            if here != dest:
+            if here != travel_target_id:
                 self._environment.note_npc_outcome(
                     npc.npc_id, self._on_the_way(errand), ongoing=True,
                 )
@@ -143,24 +134,13 @@ class NpcRunner:
         if errand.outbound:
             # Look first, then act: otherwise the report describes "the thing I handed over" as
             # "I saw it there".
-            errand.seen = self._look(npc, agents)
-            reports, line = await self._do_errand(
-                npc, errand.order, step, requester_id=errand.requester_id,
-            )
-            errand.done = errand.done + tuple(reports)
+            if not errand.seen:
+                errand.seen = self._look(npc, agents)
+            await self._do_errand(npc, errand, step)
             errand.outbound = False
-            # A destination-only errand still walked there and looked; an empty line would say
-            # nothing happened this tick.
-            self._environment.note_npc_outcome(npc.npc_id, line or "看了一眼", ongoing=False)
             return
 
-        await self._report(npc, errand, step)
-        self._environment.note_npc_outcome(
-            npc.npc_id,
-            f"回来向{self._directory.agent_name(errand.requester_id)}回了话",
-            ongoing=False,
-        )
-        self._environment.clear_errand(npc.npc_id)
+        await self._finish(npc, errand, step)
 
     def _on_the_way(self, errand: ActiveErrand) -> str:
         """The line for travel ticks; the way back doesn't restate the purpose."""
@@ -170,30 +150,31 @@ class NpcRunner:
         return f"正往{where}去{self._intent(errand.order)}"
 
     def _intent(self, order: "ErrandOrder") -> str:
-        """What kind of business he's going about (payload × whether a person is named). Category
-        only.
-
-        The message content appears only on the tick he speaks it (``_do_errand``), not on every
-        travel tick. Items are named only: what's written inside waits until it's opened.
-        """
-        to = self._directory.agent_name(order.recipient_id) if order.recipient_id else ""
-        message = (order.message or "").strip()
-        has_message = bool(message)
-        # Item and message share one addressing axis: name the recipient once.
-        if order.item_id:
-            what = self._directory.entity_name(order.item_id)
-            if has_message:
-                return f"把{what}交给{to}，再带句话" if to else f"把{what}送去，再当众传句话"
-            return f"把{what}交给{to}" if to else f"把{what}送去"
-        if has_message:
-            return f"给{to}带句话" if to else "当众传句话"
-        return f"看看{to}在不在" if to else "来这里看看"
+        """The purpose of the trip, without the words to be spoken or the names sought on the ground."""
+        lines = []
+        previous_person = ""
+        for task in order.tasks:
+            to = self._directory.agent_name(task.person_id) if task.person_id else ""
+            if task.type is ErrandTaskType.DELIVER:
+                what = self._directory.entity_name(task.item_id)
+                lines.append(f"把{what}交给{to}" if to else f"把{what}送去")
+            elif task.type is ErrandTaskType.FETCH:
+                lines.append("找东西")
+            elif task.type is ErrandTaskType.RELAY:
+                if to and task.person_id == previous_person:
+                    lines.append("带句话")
+                else:
+                    lines.append(f"给{to}带句话" if to else "当众传句话")
+            else:
+                lines.append(f"看看{to}在不在" if to else "来这里看看")
+            previous_person = task.person_id
+        return "，再".join(lines)
 
     # ------------------------------------------------------------------
     # One hop
 
     def _travel(
-        self, npc: "Npc", errand: ActiveErrand, here: str, dest: str, step: int,
+        self, npc: "Npc", errand: ActiveErrand, here: str, travel_target_id: str, step: int,
     ) -> bool:
         """Walk toward the target within this tick's pace budget; returns False if there's no way.
 
@@ -216,12 +197,12 @@ class NpcRunner:
             return False
 
         budget = NPC_PACE * self._seconds_per_step
-        while budget > 0 and here != dest:
-            path = self._environment.space.shortest_path(here, dest)
+        while budget > 0 and here != travel_target_id:
+            path = self._environment.space.shortest_path(here, travel_target_id)
             if not path or len(path) < 2:
                 logger.warning(
                     "npc_errand_no_path",
-                    extra={"npc_id": npc.npc_id, "step": step, "from": here, "to": dest},
+                    extra={"npc_id": npc.npc_id, "step": step, "from": here, "to": travel_target_id},
                 )
                 return False
             nxt = path[1]
@@ -270,142 +251,152 @@ class NpcRunner:
             lines.extend(f"  · {text}" for text in happenings)
         return f"到达时所见{when}：\n" + indent("\n".join(lines), "  ")
 
-    async def _do_errand(
-        self, npc: "Npc", order: "ErrandOrder", step: int, *, requester_id: str,
-    ) -> tuple[list[str], str]:
-        """Carry out the order at the far end and report it either way. Returns (lines reported
-        to the sender, the line onlookers see).
-
-        The two voices can't share text, but are written side by side in each branch: reading the
-        axes in two places eventually tells two stories.
-
-        "Whom to find" is the addressing axis, shared by item and message:
-
-        ==========  =========================  ==============================
-        payload     person named               no person named
-        ==========  =========================  ==============================
-        item        hand it to them            leave it here
-        message     tell them                  say it publicly here
-        neither     check whether they're in   (just bring back what he saw)
-        ==========  =========================  ==============================
-
-        "Named a person but didn't find them": bring it back unchanged, never redirect it to
-        someone else. A public message can also find nobody there to hear it.
-        """
+    async def _do_errand(self, npc: "Npc", errand: ActiveErrand, step: int) -> None:
+        """Advance the cursor after each task. A failed publish retries only its own task."""
         here = self._environment.get_body_location(npc.npc_id)
         place = self._environment.narrative_location_name(here)
-        bearer = npc.name or "某人"
-        # Whether anyone is there to receive it is only known now; the sender may not have known.
-        addressed = bool(order.recipient_id)
-        to_name = self._directory.agent_name(order.recipient_id) if addressed else ""
-        met = addressed and (
-            self._environment.get_body_location(order.recipient_id) == here
-        )
-        reports: list[str] = []
-        outcome_parts: list[str] = []
-        # Name the recipient once: twice reads like two people.
-        named = False
-
-        # ── Only a person named: the point is "are they there". Don't collapse it into "go take
-        #    a look".
-        if addressed and not order.item_id and not order.message:
-            reports.append(f"{to_name}在{place}。" if met else f"{to_name}不在{place}。")
-            outcome_parts.append(f"看到{to_name}在这儿" if met else f"没见着{to_name}")
-            named = True
-
-        # ── Item: in someone's hands or on the ground.
-        if order.item_id:
-            item = self._environment.get_entity(order.item_id)
-            item_name = (item.name if item is not None else "") or "某物"
-            if item is None or item.owner_id != npc.npc_id:
-                reports.append(f"{item_name}没能带到。")
-                outcome_parts.append(f"没能把{item_name}带来")
-            elif addressed and not met:
-                reports.append(f"{to_name}不在{place}，{item_name}没能交出去。")
-                outcome_parts.append(
-                    f"{item_name}没交出去" if named
-                    else f"没见着{to_name}，{item_name}没交出去"
+        observed: list[str] = []
+        previous_person = ""
+        while errand.next_task < len(errand.order.tasks):
+            index = errand.next_task
+            task = errand.order.tasks[index]
+            to = self._directory.agent_name(task.person_id) if task.person_id else ""
+            met = bool(task.person_id) and self._environment.get_body_location(task.person_id) == here
+            if task.type is ErrandTaskType.DELIVER:
+                report, deed = self._deliver(npc, errand, task, index, here, place, to, met)
+            elif task.type is ErrandTaskType.FETCH:
+                report, deed = self._fetch_item(npc, errand, task, index, here, place)
+            elif task.type is ErrandTaskType.RELAY:
+                report, deed = await self._relay(
+                    npc, errand, task, step, here, place, to, met,
+                    named=bool(to) and previous_person == task.person_id,
                 )
-                named = True
+            elif to:
+                report = f"{to}在{place}。" if met else f"{to}不在{place}。"
+                deed = f"看到{to}在这儿" if met else f"没见着{to}"
             else:
-                # Go through the environment's single convergence point: the placement
-                # invariant lives only there.
-                handed = f"{bearer}把{item_name}交到了{to_name}手上。"
-                dropped = f"{bearer}把{item_name}放在了此处。"
-                self._environment.change_entity_state(EntityStateChange(
-                    entity_id=order.item_id,
-                    owner_id=order.recipient_id if addressed else None,
-                    location_id=None if addressed else here,
-                    perception=scene_line(place, handed if addressed else dropped),
-                ), doer_id=npc.npc_id)
-                reports.append(
-                    f"{item_name}已交到{to_name}手上。" if addressed
-                    else f"{item_name}已放在{place}。"
-                )
-                if addressed:
-                    outcome_parts.append(
-                        f"把{item_name}交了出去" if named else f"把{item_name}交给了{to_name}"
-                    )
-                    named = True
-                else:
-                    outcome_parts.append(f"把{item_name}放在了这儿")
+                report, deed = "", "看了一眼"
+            if report:
+                errand.done += (report,)
+            errand.next_task += 1
+            previous_person = task.person_id
+            observed.append(deed)
+            self._environment.note_npc_outcome(npc.npc_id, "，".join(observed), ongoing=False)
 
-        # ── Message: directed vs area broadcast are two cells of the MessageSystem delivery
-        #    matrix, not a new mechanism.
-        if order.message:
-            # Must match ``MessageSystem._resolve_receivers`` for the public cell.
-            heard = [] if addressed else [
-                aid for aid in self._environment.agents_at(here) if aid != requester_id
-            ]
-            if addressed and not met:
-                reports.append(f"{to_name}不在{place}，话没能带到。")
-                outcome_parts.append("话也没带到" if named else f"没见着{to_name}，话没带到")
-            elif not addressed and not heard:
-                # A report saying "delivered" to an empty room would leave the sender waiting
-                # forever for a reply.
-                reports.append(f"{place}此处无人，话没有人听见。")
-                outcome_parts.append(
-                    f"{'又' if outcome_parts else ''}传了句话，但此处无人，没有人听见：{order.message}"
-                )
-            else:
-                await self._messages.publish(Message(
-                    id=str(uuid.uuid4()),
-                    world_id=self._world_id,
-                    sender_id=npc.npc_id,
-                    sender_name=bearer,
-                    content=order.message,
-                    recipients=[order.recipient_id] if addressed else None,
-                    location_scope=None if addressed else here,
-                    # Heard next tick: this tick's recipient inboxes have already gone out.
-                    deliver_step=step + 1,
-                    created_step=step,
-                    urgency=Urgency.NORMAL,
-                    # The listener remembers who said it but forms no relation with it.
-                    sender_is_agent=False,
-                    # Include the dictating sender, or standing there he'd receive his own order
-                    # as someone forging his words.
-                    doer_ids=(npc.npc_id, requester_id),
-                    metadata={"source": "errand"},
-                ))
-                if addressed:
-                    reports.append(f"话已带到{to_name}：{order.message}")
-                    outcome_parts.append(
-                        f"又带了句话：{order.message}" if named
-                        else f"给{to_name}带了句话：{order.message}"
-                    )
-                else:
-                    # Name everyone who heard it: the report must later answer "who heard this".
-                    listeners = "、".join(self._directory.agent_name(aid) for aid in heard)
-                    reports.append(f"话已在{place}当着{listeners}的面说了：{order.message}")
-                    outcome_parts.append(
-                        f"{'又' if outcome_parts else ''}当众传了句话：{order.message}"
-                    )
-        return reports, "，".join(outcome_parts)
+    def _deliver(
+        self, npc: "Npc", errand: ActiveErrand, task: ErrandTask, index: int,
+        here: str, place: str, to: str, met: bool,
+    ) -> tuple[str, str]:
+        item = self._environment.get_entity(task.item_id)
+        name = (item.name if item is not None else "") or "某物"
+        if item is None or item.owner_id != npc.npc_id:
+            errand.return_pending.discard(index)
+            return f"{name}没能带到。", f"没能把{name}带给{to}" if to else f"没能把{name}带来"
+        if to and not met:
+            return f"{to}不在{place}，{name}没能交出去。", f"没见着{to}，{name}没交出去"
+        deed = f"把{name}交给了{to}" if to else f"把{name}放在了这儿"
+        self._move_item(npc, task.item_id, here, owner=task.person_id or None, deed=deed)
+        errand.return_pending.discard(index)
+        report = f"{name}已交到{to}手上。" if to else f"{name}已放在{place}。"
+        return report, deed
+
+    async def _relay(
+        self, npc: "Npc", errand: ActiveErrand, task: ErrandTask, step: int,
+        here: str, place: str, to: str, met: bool, *, named: bool,
+    ) -> tuple[str, str]:
+        heard: list[str] = []
+        if task.person_id and not met:
+            return f"{to}不在{place}，话没能带到。", "话也没带到" if named else f"没见着{to}，话没带到"
+        if not task.person_id:
+            heard = [aid for aid in self._environment.agents_at(here) if aid != errand.requester_id]
+            if not heard:
+                return f"{place}此处无人，话没有人听见。", f"传了句话，但此处无人，没有人听见：{task.message}"
+        await self._messages.publish(Message(
+            id=str(uuid.uuid4()), world_id=self._world_id, sender_id=npc.npc_id,
+            sender_name=npc.name or "某人", content=task.message,
+            recipients=[task.person_id] if task.person_id else None,
+            location_scope=None if task.person_id else here,
+            deliver_step=step + 1, created_step=step, urgency=Urgency.NORMAL,
+            sender_is_agent=False, doer_ids=(npc.npc_id, errand.requester_id),
+            metadata={"source": "errand"},
+        ))
+        if task.person_id:
+            deed = "又带了句话" if named else f"给{to}带了句话"
+            return f"话已带到{to}：{task.message}", f"{deed}：{task.message}"
+        listeners = "、".join(self._directory.agent_name(aid) for aid in heard)
+        return f"话已在{place}当着{listeners}的面说了：{task.message}", f"当众传了句话：{task.message}"
+
+    def _fetch_item(
+        self, npc: "Npc", errand: ActiveErrand, task: ErrandTask, index: int, here: str, place: str,
+    ) -> tuple[str, str]:
+        wanted = task.fetch_item_name
+        matches = takeable_item_ids_named(self._environment.all_live_entities(), wanted, here)
+        if not matches:
+            return f"我在{place}没在地上找到能拿走的{wanted}。", "在地上找了找，没有拿东西"
+        if len(matches) > 1:
+            return f"我在{place}见地上有几件都叫{wanted}，没能确定要拿哪一件。", "在几件东西前停了停，没有拿东西"
+        (item_id,) = matches
+        if item_id != task.item_id:
+            return f"我在{place}没能找到交代我取回的那件{wanted}。", "在地上找了找，没有拿东西"
+        deed = f"从地上拿起了{wanted}"
+        self._move_item(npc, item_id, here, owner=npc.npc_id, deed=deed)
+        errand.return_pending.add(index)
+        return f"我在{place}{deed}。", deed
+
+    def _move_item(
+        self, npc: "Npc", item_id: str, here: str, *, owner: str | None, deed: str,
+    ) -> None:
+        place = self._environment.narrative_location_name(here)
+        self._environment.change_entity_state(EntityStateChange(
+            entity_id=item_id, owner_id=owner, location_id=here if owner is None else None,
+            perception=scene_line(place, f"{npc.name or '某人'}{deed}。"),
+        ), doer_id=npc.npc_id)
 
     # ------------------------------------------------------------------
     # Reporting back
 
-    async def _report(self, npc: "Npc", errand: ActiveErrand, step: int) -> None:
+    async def _finish(self, npc: "Npc", errand: ActiveErrand, step: int) -> None:
+        here = self._environment.get_body_location(npc.npc_id)
+        at_origin = here == errand.origin_id
+        requester_here = at_origin and self._environment.get_body_location(errand.requester_id) == here
+        requester = self._directory.agent_name(errand.requester_id)
+        if not at_origin:
+            origin = self._environment.narrative_location_name(errand.origin_id)
+            line = f"回不去{origin}，就地报告了任务情况"
+        elif requester_here:
+            line = f"回来向{requester}报告了任务情况"
+        else:
+            line = "回到原地，报告了任务情况"
+
+        deeds: list[str] = []
+        for index in sorted(errand.return_pending):
+            task = errand.order.tasks[index]
+            item = self._environment.get_entity(task.item_id)
+            if item is None or item.owner_id != npc.npc_id:
+                name = task.fetch_item_name or self._directory.entity_name(task.item_id)
+                deed = f"没能把{name}带回来"
+            elif here in (IN_TRANSIT, UNPLACED):
+                deed = f"没能把{item.name}带回去，东西还在手上"
+            else:
+                place = self._environment.narrative_location_name(here)
+                deed = (
+                    f"把{item.name}交给了{requester}" if requester_here
+                    else f"把{item.name}放在了{place}的地上"
+                )
+                self._move_item(
+                    npc, item.entity_id, here,
+                    owner=errand.requester_id if requester_here else None, deed=deed,
+                )
+            # Publish can fail. Keep the physical result in the report across retries and restore.
+            errand.done += (f"我{deed}。",)
+            errand.return_pending.remove(index)
+            deeds.append(deed)
+
+        await self._report(npc, errand, step, at_origin=at_origin)
+        self._environment.note_npc_outcome(npc.npc_id, "，".join([*deeds, line]), ongoing=False)
+        self._environment.clear_errand(npc.npc_id)
+
+    async def _report(self, npc: "Npc", errand: ActiveErrand, step: int, *, at_origin: bool) -> None:
         """Report what he saw and how the errand went to whoever sent him.
 
         The Message pipe's lossless transport enforces "transmit, don't interpret" in code.
@@ -415,10 +406,10 @@ class NpcRunner:
         # The brief goes in the spoken line: memory keeps only that line, and a reply remembered
         # without its question can't be recalled by what was asked.
         brief = strip_end_punct(errand.order.brief)
-        parts = [
-            f"任务报告：交代的是「{brief}」，我去了{where}执行任务，回来了。" if brief
-            else f"任务报告：我去了{where}执行任务，回来了。"
-        ]
+        order = f"交代的是「{brief}」。" if brief else ""
+        trip = f"我到了{where}" if errand.seen else f"我没能到{where}"
+        back = "回到原地了" if at_origin else "没能回到原地"
+        parts = [f"任务报告：{order}{trip}，{back}。"]
         if errands_done:
             parts.append(errands_done)
         # What he says stays true; the scene is a long snapshot, stale by next tick, that would

@@ -59,7 +59,7 @@ export const DEED_BODY: Record<DeedValue, DeedBody> = {
   [Deed.rest]: { doer: "duck", target: null, sustained: true },
   // ERRAND is `talk` without the sustain: the errand costs the teller one beat, so holding
   // the pose would draw him still talking to a runner already gone. `target: null`: the
-  // runner is an NPC, and this renderer poses no body without a mind — his answer is the walk.
+  // runner's own physical gestures belong to the later transfer, not to this assignment.
   [Deed.errand]: { doer: "talk", target: null },
 };
 

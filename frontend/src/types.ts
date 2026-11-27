@@ -370,24 +370,39 @@ export interface AgentView {
   private: AgentPrivateView;
 }
 
+export interface EntityTransferView {
+  // Position in this NPC step's saved mutation list, before visibility filtering.
+  index: number;
+  entity_id: string;
+  name: string;
+  from_owner_id: string | null;
+  to_owner_id: string | null;
+  location_id: string;
+  audience: string[] | null;
+}
+
 // A body that acts but does not think: it walks, carries, delivers and reports back. Kept apart
 // from agents, so the relation graph and character cards exclude it without any filtering.
 // Its fixed identity is the world's NpcIdentity table.
 export interface NpcView {
   npc_id: string;
   public: {
+    entity_transfers: EntityTransferView[];
     // His situation right now as one sentence composed by the backend ("pinned to the ground").
     condition: string;
     // He was moved here this beat, not walked here.
     displaced: boolean;
     carrying: Record<string, EntityView>;
   };
+  shared: {
+    entity_transfers: EntityTransferView[];
+  };
   // What nobody in the world reads: it has no mind and no actor performs it, so this is the
   // observer's alone.
   private: {
     // What happened to him this beat, as one sentence composed by the backend ("delivered the
     // letter to X"); "" when nothing did. It names no place: it happened where he ends the step.
-    // The engine keeps an Npc's doings out of every onlooker's perception, hence private.
+    // Transfer facts are separate; this observer-only summary can include private errands.
     outcome: string;
     // Something still under way, like `phase="begin"` on an action.
     ongoing: boolean;
@@ -829,12 +844,15 @@ export interface ActorTarget {
 
 export interface MapOperationTarget { target: ActorTarget; x: number; y: number }
 export type ActorOperation = "move" | "broadcast" | "talk" | "errand" | "take" | "use" | "destroy" | "physical" | "work" | "rest" | "covert" | "send_message";
+export type ErrandTaskRequest =
+  | { type: "look"; person_id?: string }
+  | { type: "deliver"; item_id: string; person_id?: string }
+  | { type: "fetch"; fetch_item_name: string }
+  | { type: "relay"; message: string; person_id?: string; announce?: boolean };
 export interface ActorOperationParameters {
   message?: string;
   destination_id?: string;
-  item_id?: string;
-  recipient_id?: string;
-  announce?: boolean;
+  tasks?: ErrandTaskRequest[];
   anonymous?: boolean;
 }
 export type ActorIntent = { turn_id: string; text: string } | {
@@ -847,8 +865,12 @@ export interface ActorRecordedIntent {
   operation: ActorOperation | null;
   target: ActorTarget | null;
   parameters: {
-    destination_id: string | null; item_id: string | null; recipient_id: string | null;
-    message: string | null; announce: boolean | null; anonymous: boolean | null;
+    destination_id: string | null;
+    tasks?: ErrandTaskRequest[] | null;
+    message: string | null;
+    anonymous: boolean | null;
+    // Recorded single-task intents can carry these fields in older steps.
+    item_id?: string | null; fetch_item_name?: string | null; recipient_id?: string | null; announce?: boolean | null;
   };
   description: string;
 }
@@ -859,7 +881,7 @@ export interface ActorDecisionSummary {
   // The bound action's own target; the card renders it under labels the operation picks.
   target: ActionTarget;
   estimated_duration_seconds: number;
-  parameters: Record<string, string | boolean | string[]>;
+  parameters: Record<string, string | boolean | string[] | ErrandTaskRequest[]>;
 }
 export interface ActorOperationCapability {
   operation: ActorOperation;

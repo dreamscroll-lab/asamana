@@ -1131,6 +1131,51 @@ def test_resolve_targets_covers_errand_and_carry_slots() -> None:
         == "[物]密信、交予:李建成"
 
 
+def test_errand_validation_scans_observations_at_every_location() -> None:
+    from tuning.validation_action import _deterministic_checks, _texts_of_result
+
+    result = {
+        "action_type": "errand", "succeeded": True, "factual_memory": "我交代了任务。",
+        "observations": [
+            {"location_id": "hall", "text": "信使出发了。"},
+            {"location_id": "gate", "text": "agent-secret 说：请把信带回来。"},
+        ],
+        "errand_orders": [{"tasks": [{"type": "relay", "message": "请把信带回来。"}]}],
+    }
+    assert "信使出发了。" in _texts_of_result(result)
+    checked = _deterministic_checks(
+        {"outputs": {"phases": {"complete": {"results": [result]}}}}, {"agent-secret"},
+    )
+    assert not checked["passed"]
+    assert any("agent-secret" in violation for violation in checked["field_violations"])
+    assert "observations 漏出了交代的内容(privileged)" in checked["field_violations"]
+
+
+def test_ordered_errand_tasks_preserve_task_specific_targets_and_spoken_words() -> None:
+    from tuning.audit_reconstruct import _errand_messages, _resolve_targets, StageCall
+    from tuning.judge_audit import _index_gloss
+    from tuning.validation_action import _errand_texts
+
+    tasks = [
+        {"type": "deliver", "item_index": 1, "person_index": 2},
+        {"type": "relay", "person_index": 1, "message": "稍候"},
+        {"type": "fetch", "fetch_item_name": "纸袋", "person_index": 2},
+        {"type": "relay", "announce": True, "message": "门已开"},
+    ]
+    extra = {"npc_candidates": {"1": "信使"}, "item_candidates": {"1": "信"},
+             "person_candidates": {"1": "甲", "2": "乙"}}
+    out = {"errand_npc_index": 1, "errand_tasks": tasks}
+    assert _resolve_targets(extra, out) == "遣:信使、送:信→乙、传话:甲、取回:纸袋、传话:当众"
+    assert _errand_messages(tasks) == "稍候；门已开"
+    assert _errand_texts({"tasks": tasks}) == ["稍候", "纸袋", "门已开"]
+    gloss = "".join(_index_gloss(StageCall(
+        stage="decision", scene="s", prompt=[], parse_ok=True, ok=True, output=out, extra=extra,
+    )))
+    assert "任务1.person_index #2 = 乙" in gloss and "任务1.item_index #1 = 信" in gloss
+    assert "任务2.person_index #1 = 甲" in gloss
+    assert "任务3.person_index" not in gloss
+
+
 def test_feedback_goals_resolve_text_from_extra() -> None:
     """Feedback goal progress: translate index back to text via the index → goal text map the
     feedback call attaches at extra.goal_texts; otherwise render degrades to "目标#N". The map uses

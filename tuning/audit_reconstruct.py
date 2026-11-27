@@ -115,6 +115,38 @@ _TARGET_SLOTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _errand_task_indices(task: dict) -> tuple[tuple[str, str, str], ...]:
+    """Only indices applicable to this task count as its targets."""
+    kind = task.get("type")
+    person = ("person_index", "person_candidates", "person")
+    if kind == "deliver":
+        return (("item_index", "item_candidates", "item"), person)
+    if kind in ("look", "relay"):
+        return (person,)
+    return ()
+
+
+def _named_errand_tasks(extra: dict[str, Any], raw: Any) -> list[dict[str, Any]]:
+    tasks = []
+    for task in raw if isinstance(raw, list) else []:
+        if isinstance(task, dict):
+            named = {key: task.get(key) for key in ("type", "fetch_item_name", "message", "announce")}
+            for slot, menu, field in _errand_task_indices(task):
+                if name := _menu_lookup(extra.get(menu), task.get(slot)):
+                    named[field] = name
+            tasks.append(named)
+    return tasks
+
+
+def _errand_messages(tasks: Any) -> str | None:
+    if not isinstance(tasks, list):
+        return None
+    return "；".join(
+        str(task["message"]) for task in tasks
+        if isinstance(task, dict) and task.get("type") == "relay" and task.get("message")
+    ) or None
+
+
 def _resolve_targets(extra: dict[str, Any], out: dict) -> str | None:
     """Translate the decision output's index targets into names / locations / things / errand-runners using the candidate maps in extra.
 
@@ -127,16 +159,33 @@ def _resolve_targets(extra: dict[str, Any], out: dict) -> str | None:
         raw = out.get(slot)
         idxs = raw if isinstance(raw, list) else ([] if raw is None else [raw])
         named[slot] = [nm for idx in idxs if (nm := _menu_lookup(extra.get(menu_key), idx))]
-    return _render_targets(named)
+    action_type = _menu_lookup(extra.get("action_menu"), out.get("selected_index"))
+    tasks = out.get("errand_tasks") if action_type in (None, "ERRAND") else None
+    return _render_targets(named, _named_errand_tasks(extra, tasks))
 
 
-def _render_targets(named: dict[str, Any]) -> str | None:
+def _render_targets(named: dict[str, Any], tasks: list[dict] | None = None) -> str | None:
     """Render {slot: [names]} with each slot's prefix; a decision beat's targets come already named."""
     parts: list[str] = []
     for slot, _menu_key, prefix in _TARGET_SLOTS:
+        if tasks and slot in ("errand_item_index", "errand_recipient_index"):
+            continue
         for nm in named.get(slot) or []:
             if f"{prefix}{nm}" not in parts:
                 parts.append(f"{prefix}{nm}")
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        kind, person = task.get("type"), task.get("person")
+        if kind == "look":
+            parts.append(f"查看:{person}" if person else "察看现场")
+        elif kind == "deliver":
+            parts.append(f"送:{task.get('item') or '某物'}→{person or '目的地'}")
+        elif kind == "fetch":
+            parts.append(f"取回:{task.get('fetch_item_name') or '某物'}")
+        elif kind == "relay":
+            audience = person or ("当众" if task.get("announce") else "某人")
+            parts.append(f"传话:{audience}")
     return "、".join(parts) or None
 
 
@@ -323,8 +372,8 @@ def _fold_beat(s: dict[str, Any], b: StageBeat) -> None:
             "action_type": p.get("action_type"),
             "action_description": p.get("action_description"),
             "expected_outcome": p.get("expected_outcome"),
-            "target": _render_targets(p.get("targets") or {}),
-            "message_content": p.get("message_content"),
+            "target": _render_targets(p.get("targets") or {}, p.get("errand_tasks")),
+            "message_content": _errand_messages(p["errand_tasks"]) if "errand_tasks" in p else p.get("message_content"),
         })
     elif b.kind == BeatKind.INTERRUPT.value:
         s["interrupt"] = {k: p.get(k) for k in ("thought", "interrupt", "doing", "trigger", "self_initiated")}
@@ -395,8 +444,9 @@ def _fold(calls: list[StageCall], agent_name: str, beats: list[StageBeat] | None
                 if c.extra.get(k) is not None:
                     s[k] = c.extra[k]
         elif c.stage == "decision":
+            action_type = _menu_lookup(c.extra.get("action_menu"), out.get("selected_index"))
             _fold_decision(s, c.extra, {
-                "action_type": _menu_lookup(c.extra.get("action_menu"), out.get("selected_index")),
+                "action_type": action_type,
                 "selected_index": out.get("selected_index"),
                 "action_description": out.get("action_description"),
                 "expected_outcome": out.get("expected_outcome"),
@@ -404,7 +454,9 @@ def _fold(calls: list[StageCall], agent_name: str, beats: list[StageBeat] | None
                 "target": _resolve_targets(c.extra, out),  # index → name / location / thing (via the extra candidate maps)
                 # The exact words actually sent (god's-eye). SEND_MESSAGE and ERRAND each have their own slot; to
                 # the audit they're the same thing: which words went out this step.
-                "message_content": out.get("message_content") or out.get("errand_message"),
+                "message_content": (_errand_messages(out["errand_tasks"])
+                                    if action_type == "ERRAND" and "errand_tasks" in out
+                                    else out.get("message_content") or out.get("errand_message")),
             })
         elif c.stage == "action":
             _fold_action(s, c, out, agent_name)

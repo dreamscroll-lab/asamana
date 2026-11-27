@@ -546,8 +546,9 @@
         "type": "errand",
         "target": "王二",
         "destination": "$ADJACENT",
-        "say": "今夜勿出，闭门待命",
-        "to": "尉迟恭",
+        "tasks": [
+          { "type": "relay", "person_id": "尉迟恭", "message": "今夜勿出，闭门待命" }
+        ],
         "description": "差王二往邻处走一趟，把话带给尉迟恭",
         "expected_outcome": "话能送到"
       },

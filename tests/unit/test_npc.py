@@ -11,7 +11,9 @@ import asyncio
 import json
 import pathlib
 
-from core.interfaces.action import ErrandOrder
+import pytest
+
+from core.interfaces.action import ErrandOrder, ErrandTask, ErrandTaskType
 from engine.npc_runner import NpcRunner
 from core.interfaces.condition import BodyCondition
 from engine.directory import LiveWorldDirectory
@@ -102,7 +104,7 @@ def test_identity_comes_from_the_directory_and_the_rest_from_the_body() -> None:
     npc = env.all_npcs()[0]
     npc.condition = BodyCondition(description="双手被反绑", since_step=2)
     npc.errand = ActiveErrand(
-        order=ErrandOrder(npc.npc_id, "gate", recipient_id="a1", message="话"),
+        order=ErrandOrder(npc.npc_id, "gate", (ErrandTask(ErrandTaskType.RELAY, person_id="a1", message="话"),)),
         requester_id="a1", origin_id="hall", assigned_step=2,
     )
     env.place_agent(agent_id="a1", location_id="hall")
@@ -135,9 +137,14 @@ def test_a_body_and_its_errand_survive_a_restore_whole() -> None:
     env.move_body(body_id=npc.npc_id, location_id="gate")
     npc.condition = BodyCondition(description="腿上带伤", since_step=5)
     npc.errand = ActiveErrand(
-        order=ErrandOrder(npc.npc_id, "hall", recipient_id="a1", message="殿下召见"),
+        order=ErrandOrder(
+            npc.npc_id, "hall", tasks=(
+                ErrandTask(ErrandTaskType.FETCH, item_id="letter", fetch_item_name="信"),
+                ErrandTask(ErrandTaskType.RELAY, person_id="a1", message="殿下召见"),
+            ),
+        ),
         requester_id="a1", origin_id="hall", outbound=False, seen="那里空无一人",
-        done=("话已带到。",), assigned_step=41,
+        done=("话已带到。",), assigned_step=41, return_pending={0}, next_task=2,
     )
 
     payload = saved(env)
@@ -154,26 +161,33 @@ def test_a_body_and_its_errand_survive_a_restore_whole() -> None:
     # The step the errand was assigned must come back too: lose it and he sets off on the restored
     # step, wasting the assignment step.
     assert back.errand.assigned_step == 41
+    assert back.errand.order.tasks[0].fetch_item_name == "信"
+    assert back.errand.order.tasks[0].type is ErrandTaskType.FETCH
+    assert back.errand.order.tasks[0].item_id == "letter"
+    assert back.errand.return_pending
     assert back.errand.seen == "那里空无一人"
     assert back.errand.done == ("话已带到。",)
-    assert (back.errand.order.recipient_id, back.errand.order.message) == ("a1", "殿下召见")
+    assert (back.errand.order.tasks[1].person_id, back.errand.order.tasks[1].message) == ("a1", "殿下召见")
     assert fresh.world_state()["npcs"] == payload["npcs"]
 
 
-def test_a_half_written_errand_is_dropped_not_thrown(caplog) -> None:
-    """An errand payload missing its destination voids only that errand, not the whole restore.
-
-    ``destination_id`` has no default and the other three axes hang off it (see the eight-cell
-    space of ErrandOrder): no destination, no errand. Raising inside restore_state would fail the
-    whole world's restore.
-    """
+@pytest.mark.parametrize("order", [
+    {"npc_id": "npc_x"},
+    {"npc_id": "npc_x", "destination_id": "gate"},
+    {"npc_id": "npc_x", "destination_id": "gate", "item_id": "letter"},
+    {"npc_id": "npc_x", "destination_id": "gate", "fetch_item_name": "信", "fetch_item_id": "letter"},
+    {"npc_id": "npc_x", "destination_id": "gate", "item_id": "letter", "fetch_item_name": "信"},
+    {"npc_id": "npc_x", "destination_id": "gate", "item_task": None, "item_id": "letter"},
+    {"npc_id": "npc_x", "destination_id": "gate", "item_task": "fetch", "item_id": "letter"},
+    {"npc_id": "npc_x", "destination_id": "gate", "item_task": "deliver"},
+    {"npc_id": "npc_x", "destination_id": "gate", "item_task": "deliver", "item_id": "letter", "fetch_item_name": "信"},
+])
+def test_unreadable_order_only_drops_the_errand(order: dict[str, object]) -> None:
     env = _world()
     npcs = {
         "npc_x": {
             "name": "王二", "gender": "男", "age": 34, "location_id": "gate",
-            # Only the NPC, no destination: a hand-written fixture / a truncated write / an old
-            # save predating the field
-            "errand": {"order": {"npc_id": "npc_x"}, "requester_id": "a1"},
+            "errand": {"order": order, "requester_id": "a1"},
         }
     }
 
@@ -205,8 +219,11 @@ def test_an_errand_lands_on_a_free_body_and_only_one() -> None:
     env.place_agent(agent_id="a1", location_id="hall")
     env.place_agent(agent_id="a2", location_id="hall")
 
-    first = ErrandOrder(npc_id, "gate", ())
-    second = ErrandOrder(npc_id, "hall", ())
+    first = ErrandOrder(npc_id, "gate")
+    second = ErrandOrder(npc_id, "hall")
+    env.move_body(body_id="a2", location_id="gate")
+    assert not env.assign_errand(second, requester_id="a2")
+    env.move_body(body_id="a2", location_id="hall")
     assert env.assign_errand(first, requester_id="a1")
     assert not env.assign_errand(second, requester_id="a2")
     assert env.get_npc(npc_id).errand.requester_id == "a1"
@@ -220,7 +237,7 @@ def test_a_held_body_takes_on_nothing_and_can_be_cut_short() -> None:
     env.spawn_npc(_seed("王二"), location_id="hall")
     npc_id = env.all_npcs()[0].npc_id
     env.place_agent(agent_id="a1", location_id="hall")
-    env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
 
     env.apply_npc_effect(NpcEffect(
         npc_id=npc_id,
@@ -233,7 +250,7 @@ def test_a_held_body_takes_on_nothing_and_can_be_cut_short() -> None:
     assert npc.errand is not None
     # Whoever stopped it wants it to stay here, so it isn't sent back.
     assert env.get_body_location(npc_id) == "hall"
-    assert not env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    assert not env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
 
     # Clearing: a second flat field shaped like the agent one, not "pass None".
     env.apply_npc_effect(NpcEffect(npc_id=npc_id, condition_cleared=True))
@@ -367,13 +384,7 @@ def test_a_body_is_named_and_described_but_never_by_its_id() -> None:
 
 
 def test_what_he_is_up_to_reads_off_which_axes_were_filled() -> None:
-    """The purpose is read from the order, not a table of action verbs; same source as the eight
-    cells of ``NpcRunner._do_errand``, which describes the result once done. When adding an axis,
-    change both, or this line says he's delivering a letter while he did something else.
-
-    Only the kind of task is stated: the message belongs to the step he actually says it, not to the
-    purpose repeated on every travel step. Items are named only.
-    """
+    """Travel describes the task; the words of a message are heard only when spoken."""
     env = _world()
     env.register_entity(WorldEntity(
         entity_id="e1", name="书信", entity_type=WorldEntityType.ITEM,
@@ -382,7 +393,14 @@ def test_what_he_is_up_to_reads_off_which_axes_were_filled() -> None:
     runner = _runner(env, souls={"a2": SoulLayer(name="阿石", gender="男", age=27)})
 
     def intent(item: str = "", to: str = "", message: str = "") -> str:
-        return runner._intent(ErrandOrder("npc_x", "gate", item_id=item, recipient_id=to, message=message))
+        tasks: list[ErrandTask] = []
+        if item:
+            tasks.append(ErrandTask(ErrandTaskType.DELIVER, item_id=item, person_id=to))
+        if message:
+            tasks.append(ErrandTask(ErrandTaskType.RELAY, person_id=to, message=message))
+        return runner._intent(ErrandOrder(
+            "npc_x", "gate", tuple(tasks) or (ErrandTask(ErrandTaskType.LOOK, person_id=to),),
+        ))
 
     assert intent(item="e1", to="a2") == "把书信交给阿石"
     assert intent(item="e1") == "把书信送去"
@@ -390,8 +408,7 @@ def test_what_he_is_up_to_reads_off_which_axes_were_filled() -> None:
     assert intent(message="快去") == "当众传句话"
     assert intent(to="a2") == "看看阿石在不在"
     assert intent() == "来这里看看"
-    # Item and message share one addressing axis, so the recipient is named once; twice reads like
-    # two people.
+    # Two consecutive tasks for the same person need only name them once.
     assert intent(item="e1", to="a2", message="快去") == "把书信交给阿石，再带句话"
     # Unknown ids always fall back to a descriptive referent, never a bare id: this sentence is for
     # people to read.

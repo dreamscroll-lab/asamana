@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from engine.clock import WorldTimeConfig
+from engine.environment import EnvironmentSystem
 from world.initializer import WorldInitializer
 from world.models import AgentDefinition, AgentTier, EmotionState, SoulLayer
 
@@ -40,7 +41,7 @@ def test_every_agent_gets_the_full_llm_cognition_stack(
     a per-agent property, only the narrative tier is (CLAUDE.md §5)."""
     initializer = WorldInitializer(container)
     agent = initializer._instantiate_agent(  # noqa: SLF001
-        world_id="w", definition=_definition("a", tier)
+        world_id="w", environment=EnvironmentSystem(), definition=_definition("a", tier)
     )
 
     # Narrative tier is preserved...
@@ -59,7 +60,7 @@ def test_cognition_mode_is_not_a_field_on_agent(container) -> None:
     """
     initializer = WorldInitializer(container)
     agent = initializer._instantiate_agent(  # noqa: SLF001
-        world_id="w", definition=_definition("bg", AgentTier.BACKGROUND)
+        world_id="w", environment=EnvironmentSystem(), definition=_definition("bg", AgentTier.BACKGROUND)
     )
 
     assert not hasattr(agent, "use_llm_cognition")
@@ -72,10 +73,10 @@ def test_memory_write_threshold_still_follows_narrative_tier(container) -> None:
     cognition-mode gate)."""
     initializer = WorldInitializer(container)
     main = initializer._instantiate_agent(  # noqa: SLF001
-        world_id="w", definition=_definition("main", AgentTier.MAIN)
+        world_id="w", environment=EnvironmentSystem(), definition=_definition("main", AgentTier.MAIN)
     )
     bg = initializer._instantiate_agent(  # noqa: SLF001
-        world_id="w", definition=_definition("bg", AgentTier.BACKGROUND)
+        world_id="w", environment=EnvironmentSystem(), definition=_definition("bg", AgentTier.BACKGROUND)
     )
 
     assert main.memory_system._is_main_character is True  # noqa: SLF001
@@ -92,6 +93,7 @@ def test_every_memory_renderer_gets_the_world_calendar(container) -> None:
     initializer = WorldInitializer(container)
     agent = initializer._instantiate_agent(  # noqa: SLF001
         world_id="w",
+        environment=EnvironmentSystem(),
         definition=_definition("a", AgentTier.MAIN),
         clock_config=WorldTimeConfig(start_hour=4, seconds_per_step=10800),
     )
