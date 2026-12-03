@@ -109,7 +109,7 @@ async def test_editing_goal_text_preserves_identity_and_all_other_fields(contain
         progress_summary="尚未等到答复",
     )
     hero.personality.set_short_term_goal_entities([original])
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
     try:
         assert await runtime.amend_actor_mind(ActorAmendments(short_term_goals=(
@@ -178,7 +178,7 @@ async def test_pending_goal_edits_preserve_feedback_added_after_saving(container
 @pytest.mark.asyncio
 async def test_amendments_saved_during_a_turn_land_at_once(container) -> None:
     runtime, agents, hero = await _hero_with_a_relation(container, "world-actor-mind-turn")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
 
     landed = await runtime.amend_actor_mind(_AMENDED)
@@ -194,7 +194,7 @@ async def test_a_turn_answered_while_an_amendment_lands_resumes_after_it(contain
     """An amendment spans awaits (the insight is embedded and stored). Answered meanwhile, the
     step must not resume alongside it and write back the goals it planned with."""
     runtime, agents, hero = await _hero_with_a_relation(container, "world-actor-mind-race")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
     storing, release = asyncio.Event(), asyncio.Event()
     add_insight = hero.memory_system.add_insight
@@ -275,7 +275,7 @@ async def test_amendments_made_during_a_decision_are_a_mind_beat_of_it(container
     await hero.relation_system.apply_interaction(OTHER, trust_delta=-0.1, affection_delta=-0.1, step=1)
     dropped = GoalEntity(id="stg-0-9", text="不再追求", goal_type="short_term")
     hero.personality.set_short_term_goal_entities([dropped])
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
 
     await runtime.amend_actor_mind(replace(_AMENDED, removed_short_term_goal_ids=(dropped.id,)))

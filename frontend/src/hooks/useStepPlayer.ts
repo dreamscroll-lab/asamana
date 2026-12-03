@@ -67,7 +67,7 @@ export function useStepPlayer(
   const [pbSeen, setPbSeen] = useState<StepView[]>([]);
 
   // --- graph ---
-  const [graph, setGraph] = useState<WorldGraph | null>(null);
+  const [graphResult, setGraphResult] = useState<{ step: number; graph: WorldGraph } | null>(null);
   const graphCache = useRef(new Map<number, WorldGraph>());
 
   // --- derived ---
@@ -182,13 +182,13 @@ export function useStepPlayer(
   useEffect(() => {
     if (!graphActive || displayStepNo == null) return;
     const cached = graphCache.current.get(displayStepNo);
-    if (cached) { setGraph(cached); return; }
+    if (cached) { setGraphResult({ step: displayStepNo, graph: cached }); return; }
     let live = true;
     api
       .graph(id, displayStepNo)
       .then((g) => {
         graphCache.current.set(displayStepNo, g);
-        if (live) setGraph(g);
+        if (live) setGraphResult({ step: displayStepNo, graph: g });
       })
       .catch(() => {});
     return () => { live = false; };
@@ -218,7 +218,7 @@ export function useStepPlayer(
     steps,
     pbIndex,
     playing,
-    graph,
+    graph: graphResult && graphResult.step === displayStepNo ? graphResult.graph : null,
     onLiveStep,
     doneRendering,
     goTo,

@@ -131,22 +131,22 @@ async def test_the_progress_beat_actually_reaches_the_step_stream(container) -> 
     from tests.unit.test_runtime_smoke import _build_agent, _build_runtime
 
     world_id = "world-ongoing-beat"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
-    environment.place_agent(agent_id="agent-1", location_id="palace")
     agent = _build_agent(container, world_id=world_id, agent_id="agent-1", name="李渊",
                          is_main_character=True)
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents={agent.agent_id: agent})
+    environment.place_agent(agent_id="agent-1", location_id="palace")
     # A WORK that SPANS steps — the whole point. (The shared helper pins estimated_steps=1,
     # which is born-zero: it starts and finishes on one step and never ticks at all.)
     container.llm_router.get(LLMScene.AGENT_DECISION_MAIN).fixed_response = (
         '{"selected_index": 3, "action_description": "重新审视案头那份手诏", "estimated_hours": 3}'
     )
 
-    await runtime.run_step([agent])                       # step 1: he sets out
+    await runtime.run_step()                       # step 1: he sets out
     begin = published()[0]["snapshot"].events_of("action")[0]
     assert begin["phase"] == "begin", "a multi-step opening must stay an opening, not 'settled'"
     assert agent.personality.state.action_status == ActionStatus.IN_PROGRESS
 
-    await runtime.run_step([agent])                       # step 2: still at it
+    await runtime.run_step()                       # step 2: still at it
     ticks = [r for r in published()[0]["snapshot"].events_of("action")
              if r.get("phase") == "ongoing_tick"]
 

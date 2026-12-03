@@ -1,6 +1,6 @@
 """NarrativeEditor narrative event injection dry-run
 
-kind=gate → _passes_llm_check (pacing gate: should an event be injected now; reason-first JSON)
+kind=gate → _decide_injection (pacing gate: should an event be injected now; reason-first JSON)
 kind=plan → _generate_injection_plan (event generation: entity spawn/alter/destroy + broadcast/message channels + content)
 Each is one NARRATIVE_EDITOR LLM call, captured by the traced router. The briefing
 (_build_narrative_summary) is driven by seeded InMemory snapshots that follow the narrative;
@@ -257,11 +257,15 @@ async def run_narrative_editor(
         world.environment.body_locations(npc.npc_id for npc in world.environment.all_npcs()), menu)
 
     error = None
-    inject = None
+    decision = None
     plan_view = None
     try:
         if kind == "gate":
-            inject = await narrative_editor._passes_llm_check(world_time, brief, menu)  # noqa: SLF001
+            remaining = world.remaining_agent_slots(config.engine.max_introduced_characters)
+            gate = await narrative_editor._decide_injection(  # noqa: SLF001
+                world_time, brief, menu, remaining if menu.places else 0,
+            )
+            decision = gate.decision.value
         else:
             plan = await narrative_editor._generate_injection_plan(  # noqa: SLF001
                 current_step=current_step, world_time=world_time,
@@ -280,7 +284,7 @@ async def run_narrative_editor(
     outputs = {
         "kind": kind,
         "brief": brief,
-        "inject": inject,
+        "decision": decision,
         "plan": plan_view,
         "candidate_agents": candidate_agents,
         "candidate_locations": candidate_location_names,

@@ -26,18 +26,18 @@ async def test_concurrent_step_is_rejected_without_releasing_first_step(containe
         return object()
 
     with patch.object(runtime, "_run_step", side_effect=blocked_step) as run_step:
-        first = asyncio.create_task(runtime.run_step([]))
+        first = asyncio.create_task(runtime.run_step())
         await entered.wait()
         try:
             with pytest.raises(ValueError, match="step in progress"):
-                await runtime.run_step([])
+                await runtime.run_step()
             assert runtime.step_in_progress
             assert run_step.call_count == 1
         finally:
             release.set()
             await first
         assert not runtime.step_in_progress
-        await runtime.run_step([])
+        await runtime.run_step()
         assert run_step.call_count == 2
 
 
@@ -46,7 +46,7 @@ async def test_failed_step_releases_reentry_guard(container) -> None:
     runtime, _, _ = _build_runtime(container, world_id="step-error")
     with patch.object(runtime, "_run_step", side_effect=RuntimeError("failed")):
         with pytest.raises(RuntimeError, match="failed"):
-            await runtime.run_step([])
+            await runtime.run_step()
     assert not runtime.step_in_progress
 
 

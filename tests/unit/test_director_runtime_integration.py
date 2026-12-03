@@ -27,7 +27,7 @@ from engine.environment import EnvironmentSystem
 from engine.narrative_editor import NarrativeEditorSettings
 from engine.executors import build_default_registry
 from engine.message_system import MessageSystem
-from engine.runtime import NarrativeRuntime
+from engine.assembly import build_runtime
 from core.interfaces.message import Message
 from core.interfaces.urgency import Urgency
 from engine.scheduler import AgentScheduler
@@ -93,8 +93,9 @@ def _runtime(container, *, trace_sink=None):
 
     message_system = MessageSystem(container.message_provider, world_id=WORLD_ID)
     broadcast_channel = BroadcastChannel()
-    directory = LiveWorldDirectory.from_agents({a.agent_id: a for a in agents}, environment)
-    runtime = NarrativeRuntime(
+    agents_by_id = {agent.agent_id: agent for agent in agents}
+    directory = LiveWorldDirectory.from_agents(agents_by_id, environment)
+    runtime = build_runtime(
         world_id=WORLD_ID,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=60)),
         scheduler=AgentScheduler(),
@@ -105,6 +106,7 @@ def _runtime(container, *, trace_sink=None):
         event_bus=container.event_bus,
         broadcast_channel=broadcast_channel,
         directory=directory,
+        agents=agents_by_id,
         executor_registry=build_default_registry(container.llm_router, directory),
         pressure_evaluator=_SignalPressure(),
         llm_router=container.llm_router,
@@ -129,7 +131,7 @@ async def test_directive_lands_in_the_same_step_it_drains(container) -> None:
     result = await _submit(runtime, environment, agents, "东市起火")
     assert result.accepted is True
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     snapshot = await container.snapshot.load(WORLD_ID, 1)
     broadcasts = snapshot.events_of("broadcast")
@@ -149,7 +151,7 @@ async def test_both_authors_share_one_event_stream_distinguished_by_hand(contain
     )
     await _submit(runtime, environment, agents, "敲钟")
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     snapshot = await container.snapshot.load(WORLD_ID, 1)
     assert [e["authored_by"] for e in snapshot.events_of("injection")] == ["director"]
@@ -173,7 +175,7 @@ async def test_a_landed_injection_is_a_beat_of_the_step_it_lands_in(container) -
     await _submit(runtime, environment, agents, "敲钟")
     assert sink.read_beats(WORLD_ID) == []
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     [beat] = sink.read_beats(WORLD_ID)
     assert (beat.step, beat.stage, beat.beat_kind, beat.agent_id, beat.actor) == (
@@ -196,7 +198,7 @@ async def test_receipt_is_attached_at_step_end_with_real_signals(container) -> N
     )
     await _submit(runtime, environment, agents, "给李建成送封急信")
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     snapshot = await container.snapshot.load(WORLD_ID, 1)
     receipt = snapshot.events_of("injection")[0]["receipt"]
@@ -224,7 +226,7 @@ async def test_directive_killing_someone_is_reaped_by_the_normal_death_path(cont
     )
     await _submit(runtime, environment, agents, "让李建成死")
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     victim = agents[1]
     assert victim.is_active is False
@@ -241,7 +243,7 @@ async def test_someone_the_director_kills_mid_action_does_not_act_on_that_step(c
     work = '{"selected_index": 3, "action_description": "批阅文书", "estimated_hours": 3}'
     container.llm_router.get(LLMScene.AGENT_DECISION_MAIN).fixed_response = work
     runtime, environment, agents, location = _runtime(container)
-    await runtime.run_step(agents)
+    await runtime.run_step()
     victim = agents[1]
     assert victim.personality.state.action_status == ActionStatus.IN_PROGRESS
     container.llm_router.get(LLMScene.DIRECTIVE).fixed_response = _directive_json(
@@ -251,7 +253,7 @@ async def test_someone_the_director_kills_mid_action_does_not_act_on_that_step(c
     )
     await _submit(runtime, environment, agents, "让李建成死")
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     snap = await container.snapshot.load("world-director", 2)
     assert [a["phase"] for a in beats(snap)
@@ -273,7 +275,7 @@ async def test_the_sentence_that_caused_an_intervention_is_kept_with_it(containe
     )
     await _submit(runtime, environment, agents, "让个不认识的人给李建成捎句话，叫他快走")
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     snapshot = await container.snapshot.load(WORLD_ID, 1)
     assert snapshot.events_of("injection")[0]["directive_text"] == (
@@ -296,7 +298,7 @@ async def test_a_message_from_the_director_makes_him_nobody_to_know(container) -
     )
     await _submit(runtime, environment, agents, "给李建成送封急信")
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     assert await agents[1].relation_system.load_existing("director") is None
 
@@ -317,7 +319,7 @@ async def test_the_record_of_my_interventions_is_readable_without_watching_them(
         message={"recipients": [2], "content": "速离此地。", "urgency": "high"},
     )
     await _submit(runtime, environment, agents, "给李建成送封急信")
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     records = await Replayer(WORLD_ID, container.snapshot).list_interventions()
 
@@ -356,7 +358,7 @@ async def test_a_torn_down_action_and_a_fresh_decision_land_in_one_step(containe
     container.llm_router.get(LLMScene.AGENT_DECISION_MAIN).fixed_response = (
         '{"selected_index": 3, "action_description": "闭门批阅文书", "estimated_hours": 6}'
     )
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     places = environment.space.all_places()
     elsewhere = next(i for i, p in enumerate(places, 1) if p.place_id != location)
@@ -373,7 +375,7 @@ async def test_a_torn_down_action_and_a_fresh_decision_land_in_one_step(containe
         recipients=[mover.agent_id], location_scope=None,
         created_step=1, deliver_step=2, urgency=Urgency.CRITICAL,
     ))
-    await runtime.run_step(agents)
+    await runtime.run_step()
     assert mover.personality.state.last_decision_step == 2, "这一步他确实跑了一轮新的认知循环"
 
     step2 = [c for c in sink.llm_calls if c.step == 2 and c.agent_id == mover.agent_id]
@@ -403,7 +405,7 @@ async def test_what_onlookers_saw_of_a_change_lands_in_each_place(container) -> 
     )
     assert (await _submit(runtime, environment, agents, "把李世民挪到别处")).accepted is True
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     snapshot = await container.snapshot.load(WORLD_ID, 1)
     [injection] = snapshot.events_of("injection")

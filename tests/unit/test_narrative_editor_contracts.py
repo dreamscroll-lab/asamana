@@ -270,12 +270,10 @@ def _imported_modules(filepath: str) -> set[str]:
 
 
 def test_e6_private_effect_channel_is_a_separate_module() -> None:
-    """The world-mutation channel is a separate module; NarrativeEditor takes only the entity
-    mutations from it.
+    """The editor can plan ground-object changes and the introduction of new characters.
 
-    Locks the import surface: ``VitalityMutation`` / ``RelocateMutation`` showing up in event.py
-    means someone is paving a way for the narrative editor to touch people. The channel's own
-    permission table (``_permits``) is tested separately in test_world_mutation.
+    The allowlist keeps existing people's vitality, location and condition under the director's
+    control. The channel separately enforces those permissions at application time.
     """
     import ast
     assert Path("engine/world_mutation.py").is_file()
@@ -287,10 +285,10 @@ def test_e6_private_effect_channel_is_a_separate_module() -> None:
         for alias in node.names
     }
     assert imported <= {
-        "EntityMutation", "Mutation", "SpawnMutation", "WorldMutationChannel",
+        "EntityMutation", "AddAgentMutation", "Mutation", "SpawnMutation",
         "parse_entity_mutation", "parse_spawn",
     }, (
-        f"engine/narrative_editor.py 从世界突变通道导入了 {imported}。私有效果规则:LLM 编辑只能动地上的物件,"
+        f"NarrativeEditor 导入了 {imported}。编辑器可以引入配角和改变地上的物件，"
         "人的生死与去向只对导演开放。"
     )
 

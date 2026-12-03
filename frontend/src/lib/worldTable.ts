@@ -47,6 +47,7 @@ export interface TableState<T> {
 }
 
 interface Entry<T> {
+  epoch?: string;
   state: TableState<T>;
   pending: Promise<Table<T>> | null;
   listeners: Set<() => void>;
@@ -57,8 +58,9 @@ interface Entry<T> {
 }
 
 export interface WorldTable<T> {
-  load(worldId: string): Promise<Table<T>>;
+  load(worldId: string, epoch?: string): Promise<Table<T>>;
   reload(worldId: string): Promise<Table<T>>;
+  ensure(worldId: string, ids: string[]): Promise<void>;
   useTable(worldId: string): TableState<T>;
 }
 
@@ -96,8 +98,17 @@ export function worldTable<T>(fetch: (worldId: string) => Promise<T[]>, keyOf: (
     for (const listener of entry.listeners) listener();
   };
 
-  const load = (worldId: string): Promise<Table<T>> => {
+  const load = (worldId: string, epoch?: string): Promise<Table<T>> => {
     const entry = entryFor(worldId);
+    if (epoch !== undefined && epoch !== entry.epoch) {
+      if (entry.epoch !== undefined) {
+        // A reset discards characters introduced on the previous timeline, including pending reads.
+        entry.pending = null;
+        entry.loaded = false;
+        publish(entry, { status: "loading", table: Object.freeze({}), error: null });
+      }
+      entry.epoch = epoch;
+    }
     if (entry.pending) return entry.pending;
     if (entry.state.status === "ready" && !entry.state.error) return Promise.resolve(entry.state.table);
     entry.checkedMissing.clear();
@@ -109,6 +120,14 @@ export function worldTable<T>(fetch: (worldId: string) => Promise<T[]>, keyOf: (
     const entry = entryFor(worldId);
     entry.checkedMissing.clear();
     return read(worldId, entry);
+  };
+
+  const ensure = async (worldId: string, ids: string[]): Promise<void> => {
+    const table = await load(worldId);
+    if (ids.some((id) => !Object.hasOwn(table, id))) {
+      // A committed snapshot proves the id exists even if an earlier lookup missed it.
+      await (entryFor(worldId).pending ?? reload(worldId));
+    }
   };
 
   const recover = (worldId: string, entry: Entry<T>, id: string): void => {
@@ -163,5 +182,5 @@ export function worldTable<T>(fetch: (worldId: string) => Promise<T[]>, keyOf: (
     return state;
   };
 
-  return { load, reload, useTable };
+  return { load, reload, ensure, useTable };
 }

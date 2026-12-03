@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
 from core.interfaces.message import Message
 from core.interfaces.snapshot import EngineState, WorldSnapshot, WorldState
+from providers.snapshot.file import FileSnapshotProvider
+from providers.snapshot.in_memory import InMemorySnapshotProvider
 
 
 @pytest.mark.asyncio
@@ -179,3 +182,21 @@ async def test_in_memory_snapshot_provider(container) -> None:
     assert await container.snapshot.load("world-1", 3) == later_snapshot
     assert await container.snapshot.list_steps("world-1") == [1, 3]
     assert await container.snapshot.load_latest("world-1") == later_snapshot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_backed", [False, True])
+async def test_runtime_agent_definitions_are_world_scoped(tmp_path: Path, file_backed: bool) -> None:
+    provider = FileSnapshotProvider(str(tmp_path)) if file_backed else InMemorySnapshotProvider()
+    data = {"characters": [{"agent_id": "a"}]}
+    assert await provider.load_runtime_agent_definitions("world") is None
+    await provider.save_runtime_agent_definitions("world", data)
+    data["characters"].clear()
+    if file_backed:
+        provider = FileSnapshotProvider(str(tmp_path))
+    await provider.delete_steps_after("world", 0)
+    loaded = await provider.load_runtime_agent_definitions("world")
+    assert loaded == {"characters": [{"agent_id": "a"}]}
+    assert await provider.load_runtime_agent_definitions("other") is None
+    await provider.delete_world("world")
+    assert await provider.load_runtime_agent_definitions("world") is None

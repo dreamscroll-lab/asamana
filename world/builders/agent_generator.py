@@ -6,42 +6,28 @@ import asyncio
 import json
 from typing import Any, Mapping
 
-from agent.need import (
-    NEED_INTENSITY_RANGE, NEED_WEIGHT_RANGE, NeedState, NeedType, build_innate_needs,
-)
-from agent.personality import (
-    SECRET_LABEL,
-    EmotionState,
-    EmotionType,
-    SoulLayer,
-    parse_emotion_type,
-)
 from core.context import annotate_call, observe_stage
 from core.interfaces.llm import (
     LLMMessage,
     LLMResponse,
     LLMRouter,
     LLMScene,
-    coerce_bool,
     extract_json_object,
     output_budget,
 )
 from core.interfaces.trace import Stage
 from core.logging import get_logger
+from agent.personality import SECRET_LABEL, EmotionType
 from core.prompts import (
-    EMOTION_INTENSITY_DEFINITION,
-    EMOTION_INTENSITY_RANGE,
-    EMOTION_VALENCE_RANGE,
-    EMOTION_VALENCE_DEFINITION,
+    EMOTION_INTENSITY_DEFINITION, EMOTION_VALENCE_DEFINITION,
     NEED_INTENSITY_DEFINITION, NEED_TYPE_DEFINITION, NEED_WEIGHT_DEFINITION, relation_legend,
 )
-from core.coerce import (
-    coerce_float, coerce_mapping_list, coerce_optional_str, coerce_str, coerce_str_list,
-)
+from core.coerce import coerce_str
+from world.persona import DISTINCT_NEEDS_RULE, LONG_TERM_GOAL_GUIDANCE, definition_from_persona
 
 from world.identity_color import PALETTE_CHOICES, resolve_identity_colors
 from world.models import (
-    AgentDefinition, AgentTier, CastDesign, FigureCastRole, unique_agent_id,
+    AgentDefinition, CastDesign, FigureCastRole, unique_agent_id,
     ThemeAnalysis, ThemeFigure,
 )
 from world.builders import LOCATION_NAME_RULE, BuildReplyRejected, complete_with_build_retry
@@ -197,9 +183,7 @@ class AgentGenerator:
         )
 
         system_sections.append(
-            "【约束】\n"
-            "- initial_needs 和 hidden_needs 的内容不可以重复，即 type 和 label 不可以相同：如果 "
-            "initial_needs 已经有了，那 hidden_needs 就不可以再出现，宁愿为空也不可以重复。"
+            "【约束】\n" + DISTINCT_NEEDS_RULE
         )
         system_prompt = "\n\n".join(system_sections)
 
@@ -217,7 +201,7 @@ class AgentGenerator:
             "appearance": "外在形象（一句话，≤40字）：体貌、衣着或气度的标志性特征。用第三人称，只写长期稳定的外在特征，不写此刻的动作或情绪。",
             "signature_color": f"最能代表该角色气质的颜色，从以下选项中选一个填入（只填英文名）：{PALETTE_CHOICES}。凭其身份、性格与处世气度择一最贴切者。",
             "life_goal": "人生目标（一句话、≤50字），可选，也可以没有，不用硬编。用第一人称。",
-            "long_term_goals": ["当前阶段的长期目标（一句话、每条≤40字，最多3条）。长期目标是要走很长一段路才能推进或守住的【方向】：比手头的小事远得多、又不像 life_goal 那样遥不可及，需持续奋斗、不会轻易到手，且是个能长出多种走法的方向，而非某一桩具体的事或一次具体行动。以角色自身当下的视角表述意图，不得引用任何事件的史称或事后命名，不得把尚未发生的事件当作已确定的未来，这个很重要！"],
+            "long_term_goals": [LONG_TERM_GOAL_GUIDANCE],
             "initial_location": f"初始地点（{LOCATION_NAME_RULE}），需要结合角色本身和开局情景选择地点，不要乱选。",
             "initial_emotion": {
                 "primary": f"情绪类型（{EmotionType.prompt_list()} 之一）",
@@ -289,191 +273,14 @@ class AgentGenerator:
         payload: Mapping[str, Any],
         agent_id: str,
     ) -> AgentDefinition:
-        _active = _need_states_from_payload(payload.get("initial_needs")) or _default_need_states(figure)
-        _hidden = _need_states_from_payload(payload.get("hidden_needs"), default_hidden=True)
-        # If the LLM omits them, leave them empty and don't retry: any fallback trait/value words would push the character toward one narrative type.
-        # Deduplicated in order: the model sometimes repeats a word (['体面', '体面']).
-        core_traits = list(dict.fromkeys(coerce_str_list(payload.get("core_traits"))))
-        core_values = list(dict.fromkeys(coerce_str_list(payload.get("core_values"))))
-        missing = [k for k, v in (("core_traits", core_traits), ("core_values", core_values)) if not v]
-        if missing:
-            logger.warning(
-                "agent_definition_fields_missing",
-                extra={"figure_name": figure.name, "fields": missing},
-            )
-        soul = SoulLayer(
-            # figure.name is the join key fixed by the ThemeAnalyzer call: initial_relations'
-            # source_name/target_name and historical_events' related_figures all join on it (see the
-            # initializer's name_to_id). Don't trust the name echoed by this call instead: if the model adds
-            # an honorific, all of that character's seed relations and backstory memories silently miss while
-            # the build still reports success.
-            name=figure.name,
-            role=figure.role,
-            agent_id=agent_id,
-            age=figure.age,
-            gender=figure.gender,
-            core_traits=core_traits,
-            core_values=core_values,
-            # Fallbacks must stay timeless: figure.brief is a step-0 present-moment
-            # seed, and self_image/background are frozen soul fields fed into every
-            # runtime cognition prompt — seeding them from brief would freeze a
-            # step-0 situation (and any predicted future) permanently into identity.
-            self_image=coerce_str(payload.get("self_image"), fallback=f"我是{figure.name}"),
-            background=coerce_str(payload.get("background"), fallback=""),
-            appearance=coerce_str(payload.get("appearance"), fallback=""),
-            # soul.color (final hex) is assigned cast-wide AFTER all figures are
-            # generated (see resolve_identity_colors) — distinctness is a set-level
-            # constraint an isolated per-figure call can't satisfy. The LLM's color
-            # NAME rides in metadata as the resolver's input.
-            # No fallback — the prompt says life_goal is optional, so absent stays
-            # absent: one shared placeholder would give every agent who lacks one the
-            # same life goal, and this field is an identity anchor fed into runtime
-            # cognition prompts. For the same reason it must never be backfilled from
-            # core_tension — that is a build-time invariant, and putting it on a soul
-            # leaks it into runtime emergence.
-            life_goal=coerce_optional_str(payload.get("life_goal")),
-            # From ThemeAnalyzer, not this call: only that call sees the whole cast, so only it can
-            # keep cross-figure facts (how many hold which secret) consistent.
-            secret=figure.secret,
-            # Not generated: a generated bottom line is mostly a stock moral guard rail that keeps
-            # every character from crossing the story's lines. The setup can still give one.
-            innate_needs=build_innate_needs(_active, _hidden),
+        # WorldConfig resolves the returned name; passing it through preserves map aliases.
+        location = coerce_str(payload.get("initial_location")) or (
+            analysis.key_locations[0].name if analysis.key_locations else "origin"
         )
-        return AgentDefinition(
-            agent_id=agent_id,
-            tier=figure.tier,
-            soul=soul,
-            # Keep the LLM's text as-is (it may be a name, alias or id) and don't resolve it here. Text →
-            # location id has one owner, ``WorldConfig.resolve_location_id`` (accepts ids, aliases and display
-            # names), called by world/builder.py at assembly. Slugifying here first would grind "东宫" into a
-            # nonexistent id the real resolver can't recognize, and every character would fall back to the
-            # same default location.
-            initial_location=(
-                coerce_str(payload.get("initial_location"))
-                or _pick_initial_location(figure, analysis)
-            ),
-            initial_emotion=_emotion_from_payload(payload.get("initial_emotion"), fallback=_default_emotion(figure)),
-            long_term_goals=coerce_str_list(payload.get("long_term_goals")),
-            metadata={
-                "brief": figure.brief,
-                "source": "llm",
-                # Transient: the LLM's narrative color name, consumed by
-                # resolve_identity_colors after the whole cast is generated.
-                "signature_color": coerce_str(payload.get("signature_color"), fallback=""),
-            },
+        definition = definition_from_persona(
+            figure, payload, agent_id=agent_id, initial_location=location, emotion_trigger="世界初始化",
         )
-
-
-
-
-
-def _pick_initial_location(figure: ThemeFigure, analysis: ThemeAnalysis) -> str:
-    return analysis.key_locations[0].name if analysis.key_locations else "origin"
-
-
-def _default_emotion(figure: ThemeFigure) -> EmotionState:
-    """Tension-neutral fallback emotion when the LLM omits initial_emotion.
-
-    Uses a flat NEUTRAL emotion with zero valence — pre-tuned positive /
-    negative valence would presuppose a particular narrative posture and
-    bias subsequent perception. Tier shapes intensity only (main characters
-    enter with slightly more affective charge than background agents).
-    """
-    intensity = 0.4 if figure.tier == AgentTier.MAIN else 0.3
-    return EmotionState(
-        primary=EmotionType.NEUTRAL,
-        intensity=intensity,
-        valence=0.0,
-        triggered_by="世界初始化",
-    )
-
-
-def _emotion_from_payload(value: Any, *, fallback: EmotionState) -> EmotionState:
-    if isinstance(value, Mapping):
-        raw_primary = coerce_str(value.get("primary"), fallback=fallback.primary.value)
-        return EmotionState(
-            primary=parse_emotion_type(raw_primary),
-            intensity=coerce_float(
-                value.get("intensity"), default=fallback.intensity,
-                minimum=EMOTION_INTENSITY_RANGE[0], maximum=EMOTION_INTENSITY_RANGE[1],
-            ),
-            valence=coerce_float(
-                value.get("valence"), default=fallback.valence,
-                minimum=EMOTION_VALENCE_RANGE[0], maximum=EMOTION_VALENCE_RANGE[1],
-            ),
-            triggered_by=coerce_optional_str(value.get("triggered_by")) or fallback.triggered_by,
+        definition.metadata.update(
+            brief=figure.brief, signature_color=coerce_str(payload.get("signature_color")),
         )
-    label = coerce_str(value)
-    if not label:
-        return fallback
-    emotion_type = parse_emotion_type(label)
-    if emotion_type in {EmotionType.ANGER, EmotionType.FRUSTRATION, EmotionType.FEAR, EmotionType.DISGUST, EmotionType.SHAME, EmotionType.CONTEMPT, EmotionType.SADNESS, EmotionType.JEALOUSY}:
-        return EmotionState(primary=emotion_type, intensity=0.6, valence=-0.45, triggered_by="人物生成")
-    if emotion_type in {EmotionType.JOY, EmotionType.ANTICIPATION, EmotionType.TRUST, EmotionType.PRIDE}:
-        return EmotionState(primary=emotion_type, intensity=0.45, valence=0.15, triggered_by="人物生成")
-    return EmotionState(primary=emotion_type, intensity=0.3, valence=0.0, triggered_by="人物生成")
-
-
-#: A need the persona names is a live one; at zero intensity it would score zero in need
-#: competition, so a generated need keeps at least this much (stricter than ``NEED_INTENSITY_RANGE``).
-GENERATED_NEED_INTENSITY_FLOOR = 0.05
-
-
-def _need_states_from_payload(value: Any, *, default_hidden: bool = False) -> list[NeedState]:
-    states: list[NeedState] = []
-    for item in coerce_mapping_list(value):
-        need_type = _coerce_need_type(item.get("type"))
-        if need_type is None:
-            continue
-        states.append(
-            NeedState(
-                type=need_type,
-                label=coerce_str(item.get("label"), fallback=_default_need_label(need_type)),
-                intensity=coerce_float(
-                    item.get("intensity"), default=0.4,
-                    minimum=GENERATED_NEED_INTENSITY_FLOOR, maximum=NEED_INTENSITY_RANGE[1],
-                ),
-                weight=coerce_float(
-                    item.get("weight"), default=1.0,
-                    minimum=NEED_WEIGHT_RANGE[0], maximum=NEED_WEIGHT_RANGE[1],
-                ),
-                is_hidden=coerce_bool(item.get("is_hidden"), default_hidden),
-            )
-        )
-    return states
-
-
-def _default_need_states(figure: ThemeFigure) -> list[NeedState]:
-    if figure.tier == AgentTier.MAIN:
-        return [
-            NeedState(NeedType.SAFETY, "减少不确定性", intensity=0.70, weight=1.0),
-            NeedState(NeedType.ESTEEM, "维护地位", intensity=0.62, weight=1.0),
-            NeedState(NeedType.SOCIAL, "维系关键盟友", intensity=0.58, weight=1.0),
-            NeedState(NeedType.SELF_ACTUALIZATION, "推进长远布局", intensity=0.66, weight=1.0),
-        ]
-    return [
-        NeedState(NeedType.SAFETY, "保持安全", intensity=0.64, weight=1.0),
-        NeedState(NeedType.SOCIAL, "与盟友保持一致", intensity=0.48, weight=1.0),
-        NeedState(NeedType.ESTEEM, "避免受辱", intensity=0.42, weight=1.0),
-    ]
-
-
-def _coerce_need_type(value: Any) -> NeedType | None:
-    text = coerce_str(value).lower()
-    if not text:
-        return None
-    try:
-        return NeedType(text)
-    except ValueError:
-        return None
-
-
-def _default_need_label(need_type: NeedType) -> str:
-    mapping = {
-        NeedType.PHYSIOLOGICAL: "维持健康与体力",
-        NeedType.SAFETY: "保持安全、降低风险",
-        NeedType.SOCIAL: "维系联系与信任",
-        NeedType.ESTEEM: "维护地位与尊严",
-        NeedType.SELF_ACTUALIZATION: "推进长远目标",
-    }
-    return mapping[need_type]
+        return definition

@@ -49,7 +49,7 @@ def _emotion_str(e: dict | None) -> str:
 def _block(inputs: dict[str, Any], outputs: dict[str, Any]) -> str:
     lines: list[str] = []
     kind = inputs.get("kind", "self")
-    tier = "主角" if inputs.get("is_main_character") else "背景角色"
+    tier = "主角" if inputs.get("is_main_character") else "配角"
     traits = "、".join(inputs.get("core_traits") or []) or "—"
     lines.append(f"### {('行动者' if kind == 'self' else '承受方')}:{inputs.get('doer_name')}"
                  f"（{tier}；性格特点：{traits}）")

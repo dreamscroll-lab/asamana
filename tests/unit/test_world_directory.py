@@ -95,7 +95,7 @@ def test_all_agent_names_returns_full_map() -> None:
     assert directory.all_agent_names() == {"a1": "李世民", "a2": "尉迟恭"}
 
 
-def test_from_agents_builds_souls_from_personality() -> None:
+def test_from_agents_resolves_characters_admitted_after_construction() -> None:
     class _Personality:
         def __init__(self, soul: SoulLayer) -> None:
             self.soul = soul
@@ -107,7 +107,11 @@ def test_from_agents_builds_souls_from_personality() -> None:
     env = EnvironmentSystem()
     agents = {"a1": _Agent(SoulLayer(name="李世民", agent_id="a1"))}
     directory = LiveWorldDirectory.from_agents(agents, env)
-    assert directory.agent_name("a1") == "李世民"
+    agents["a2"] = _Agent(SoulLayer(name="冬青", agent_id="a2"))
+    assert directory.agent_name("a2") == "冬青"
+    assert directory.agent_identity_map(["a2"])["a2"].name == "冬青"
+    assert directory.all_agent_names() == {"a1": "李世民", "a2": "冬青"}
+    assert directory.describe("a2").name == "冬青"
 
 
 # ---------------------------------------------------------------------------

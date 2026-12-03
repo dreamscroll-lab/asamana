@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Set
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,6 +87,13 @@ class VectorStoreProvider(ABC):
         """Create a collection if it does not exist."""
 
     @abstractmethod
+    async def prune_world_collections(self, world_id: str, *, keep: Set[str]) -> None:
+        """Drop collections in this world's namespace except the exact collection names in keep.
+
+        Restore supplies every memory stream of every committed character. Streams from a
+        discarded introduction must be empty if the same identity enters the world again.
+        """
+
     async def delete_world(self, world_id: str) -> None:
         """Purge every collection belonging to *world_id*.
 
@@ -93,3 +101,4 @@ class VectorStoreProvider(ABC):
         so this drops every collection whose name starts with ``f"{world_id}:"``.
         Called by whole-world deletion; irreversible.
         """
+        await self.prune_world_collections(world_id, keep=frozenset())

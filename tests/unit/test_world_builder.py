@@ -480,6 +480,19 @@ async def test_agent_generator_schema_does_not_ask_to_echo_identity() -> None:
         assert definition.agent_id != "agent-typo"
 
 
+def test_runtime_persona_requests_only_missing_identity_and_an_initial_location() -> None:
+    import json
+
+    from world.character_introduction import _SYSTEM as runtime_prompt
+
+    schema = json.loads(runtime_prompt.splitlines()[-1])
+    assert list(schema)[0] == "reason"
+    assert {"role", "age", "gender", "secret", "location_index"} <= schema.keys()
+    assert "name" not in schema
+    assert "登场" not in runtime_prompt
+    assert "结合人物身份和当前处境" in schema["location_index"]
+
+
 @pytest.mark.asyncio
 async def test_agent_generator_prompt_splits_need_weight_from_intensity() -> None:
     """initial_needs guidance must separate weight (identity/lifetime) from intensity
@@ -1047,7 +1060,7 @@ def test_the_mindless_tier_is_named_by_appellation_not_by_person():
 @pytest.mark.asyncio
 async def test_agent_generator_warns_when_traits_or_values_missing(container, caplog) -> None:
     """Missing core_traits/core_values: no retry, left empty, one warning per character."""
-    with caplog.at_level("WARNING", logger="world.builders.agent_generator"):
+    with caplog.at_level("WARNING", logger="world.persona"):
         definitions = await AgentGenerator(container.llm_router).generate(_analysis())
 
     assert all(not d.soul.core_traits and not d.soul.core_values for d in definitions)

@@ -14,10 +14,13 @@ import pytest
 from core.interfaces.relation import AgentRelation
 from core.interfaces.snapshot import WorldSnapshot
 from core.interfaces.trace import LLMCallTrace, StepTrace
+from core.interfaces.vector_store import VectorStoreProvider
 from providers.snapshot.in_memory import InMemorySnapshotProvider
 from providers.trace.in_memory import InMemoryTraceSink
 from providers.trace.null import NullTraceSink
+from providers.vector_store.file import FileVectorStore
 from providers.vector_store.in_memory import InMemoryVectorStore
+from tuning.dry_run import DryRunVectorStore
 from world.catalog import WorldCatalog
 
 
@@ -70,6 +73,33 @@ async def test_in_memory_vector_store_delete_world_purges_only_target() -> None:
     assert len(await store.list_all("wa:a1:memory:factual")) == 1
     # Other world untouched.
     assert len(await store.list_all("wb:b1:memory:factual")) == 1
+
+
+@pytest.mark.parametrize("backend", ["memory", "file", "dry_run"])
+async def test_prune_discards_only_the_worlds_absent_character(backend: str, tmp_path: Path) -> None:
+    store: VectorStoreProvider = FileVectorStore(str(tmp_path)) if backend == "file" else InMemoryVectorStore()
+    kept = "world:actor:memory:factual"
+    orphan = "world:actor-2:memory:factual"
+    other_world = "world-2:actor-2:memory:factual"
+    for collection in (kept, orphan, other_world):
+        await store.upsert(collection, "one", [1.0], None, {})
+
+    baseline = store
+    if backend == "dry_run":
+        store = DryRunVectorStore(baseline)
+        await store.upsert(orphan, "local", [1.0], None, {})
+    await store.prune_world_collections("world", keep={kept})
+    if backend == "file":
+        store = FileVectorStore(str(tmp_path))
+    if backend == "dry_run":
+        assert await baseline.list_all(orphan)
+    assert await store.list_all(orphan) == []
+    assert [row.id for row in await store.list_all(kept)] == ["one"]
+    assert [row.id for row in await store.list_all(other_world)] == ["one"]
+
+    await store.upsert(orphan, "new", [1.0], None, {})
+    await store.prune_world_collections("world", keep={kept, orphan})
+    assert [row.id for row in await store.search(orphan, [1.0], None)] == ["new"]
 
 
 def test_in_memory_trace_sink_delete_world_purges_only_target() -> None:

@@ -247,6 +247,8 @@ class Agent:
     # Scheduled periodically by the runtime.
     relation_evolution: RelationEvolution | None = None
 
+    created_step: int = 0
+
     def __post_init__(self) -> None:
         self._perception_layer = PerceptionMemoryLayer(
             memory_system=self.memory_system,
@@ -2211,6 +2213,7 @@ def snapshot_agent_state(agent: "Agent") -> Dict[str, Any]:
     soul = agent.personality.soul
     return {
         **asdict(agent.committed_state()),
+        "created_step": agent.created_step,
         "agent_name": soul.name,
         "is_main_character": agent.is_main_character,
         # Visible at a glance, like the name: anyone in his presence sees them.

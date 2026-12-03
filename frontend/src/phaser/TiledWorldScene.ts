@@ -1036,9 +1036,8 @@ export class TiledWorldScene
       this.tokens.delete(id);
       this.placed.delete(id);
     }
-    // A body this step doesn't report is not on the map: out of the viewer's sight. The god view
-    // reports every body every step, so there it never happens. Don't leave the token standing
-    // where it was last seen: letters, dialogue and the camera would treat the ghost as present.
+    // A body can leave the viewer's sight, or a seek can precede its introduction. Remove its
+    // token so letters, dialogue and the camera only use bodies present in the displayed step.
     const reported = new Set(states.map((s) => s.agent_id));
     const departures: Promise<void>[] = [];
     for (const [id, tok] of [...this.tokens]) {

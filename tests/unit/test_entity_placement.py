@@ -488,7 +488,10 @@ def test_a_placed_thing_announces_itself_where_it_lands() -> None:
 _ENTITY_FIELDS = frozenset(f.name for f in dataclasses.fields(WorldEntity))
 _WRITE_OWNER = Path("engine/environment.py")
 # Same field name but not an entity: ``NeedType.__new__`` sets description on enum members.
-_NOT_ENTITIES = {(Path("agent/need.py"), "obj.description")}
+_NOT_ENTITIES = {
+    (Path("agent/need.py"), "obj.description"),
+    (Path("engine/runtime.py"), "agent.created_step"),
+}
 
 
 def _entity_field_writes(source: str) -> list[str]:

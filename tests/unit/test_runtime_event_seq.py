@@ -1,9 +1,7 @@
 """Runtime event-seq contract.
 
-`seq` is a per-world monotonic ordinal stamped on every event of a step (action, delivered
-message, broadcast, injection) in emission order: an engine-level
-property, not a render concept. Within a step the order is messages → broadcasts → actions →
-world events (arrivals-before-actions: deliveries and broadcasts were emitted last step).
+`seq` is a per-world monotonic ordinal stamped on every event of a step. Within a step the
+order is messages → broadcasts → agent additions → actions → other injections.
 Consumers order events by it; the renderer sorts intra-step events by seq, so a death broadcast
 can't show up before the victim's last action, and the replayer preserves order.
 
@@ -48,17 +46,19 @@ def _is_strictly_increasing(seqs: list[int]) -> bool:
 @pytest.mark.asyncio
 async def test_step_assigns_seq_across_all_channels_in_emission_order(container) -> None:
     """One step's action records + delivered messages + broadcast snapshots
-    + world events all carry a strictly increasing ``seq`` — messages first,
-    then broadcasts, then actions, then events (arrivals-before-actions)."""
+    + ordinary injections all carry a strictly increasing ``seq`` — messages first,
+    then broadcasts, then actions, then ordinary injections."""
     published = tap(container.event_bus)
     world_id = "world-seq-order"
-    runtime, environment, message_system = _build_runtime(container, world_id=world_id)
-    environment.place_agent(agent_id="agent-1", location_id="palace")
-    environment.place_agent(agent_id="agent-2", location_id="palace")
     agents = [
         _build_agent(container, world_id=world_id, agent_id="agent-1", name="Li Shimin", is_main_character=True),
         _build_agent(container, world_id=world_id, agent_id="agent-2", name="Li Jiancheng", is_main_character=False),
     ]
+    runtime, environment, message_system = _build_runtime(
+        container, world_id=world_id, agents={agent.agent_id: agent for agent in agents},
+    )
+    environment.place_agent(agent_id="agent-1", location_id="palace")
+    environment.place_agent(agent_id="agent-2", location_id="palace")
     _set_work_decision(container)
 
     # Publish a message that will be delivered at step 2 so this step has
@@ -76,7 +76,7 @@ async def test_step_assigns_seq_across_all_channels_in_emission_order(container)
         )
     )
     # Advance one step so message becomes deliverable next step.
-    await runtime.run_step(agents)
+    await runtime.run_step()
     # Consume its event to keep bus tidy.
     published()
 
@@ -96,7 +96,7 @@ async def test_step_assigns_seq_across_all_channels_in_emission_order(container)
         )
     )
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
     published_step = published()[0]
 
     snapshot = published_step["snapshot"]
@@ -146,18 +146,20 @@ async def test_seq_continues_monotonically_across_steps(container) -> None:
     step N's maximum seq."""
     published = tap(container.event_bus)
     world_id = "world-seq-cross-step"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
-    environment.place_agent(agent_id="agent-1", location_id="palace")
-    environment.place_agent(agent_id="agent-2", location_id="palace")
     agents = [
         _build_agent(container, world_id=world_id, agent_id="agent-1", name="A", is_main_character=True),
         _build_agent(container, world_id=world_id, agent_id="agent-2", name="B", is_main_character=False),
     ]
+    runtime, environment, _ = _build_runtime(
+        container, world_id=world_id, agents={agent.agent_id: agent for agent in agents},
+    )
+    environment.place_agent(agent_id="agent-1", location_id="palace")
+    environment.place_agent(agent_id="agent-2", location_id="palace")
     _set_work_decision(container)
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
     step1 = published()[0]
-    await runtime.run_step(agents)
+    await runtime.run_step()
     step2 = published()[0]
 
     step1_max = max(r["seq"] for r in step1["snapshot"].events)
@@ -212,13 +214,15 @@ async def test_step_view_read_models_carry_seq(container) -> None:
     scope's events."""
     published = tap(container.event_bus)
     world_id = "world-seq-readmodels"
-    runtime, environment, message_system = _build_runtime(container, world_id=world_id)
-    environment.place_agent(agent_id="agent-1", location_id="palace")
-    environment.place_agent(agent_id="agent-2", location_id="palace")
     agents = [
         _build_agent(container, world_id=world_id, agent_id="agent-1", name="A", is_main_character=True),
         _build_agent(container, world_id=world_id, agent_id="agent-2", name="B", is_main_character=False),
     ]
+    runtime, environment, message_system = _build_runtime(
+        container, world_id=world_id, agents={agent.agent_id: agent for agent in agents},
+    )
+    environment.place_agent(agent_id="agent-1", location_id="palace")
+    environment.place_agent(agent_id="agent-2", location_id="palace")
     _set_work_decision(container)
     await message_system.publish(
         Message(
@@ -232,7 +236,7 @@ async def test_step_view_read_models_carry_seq(container) -> None:
             deliver_step=2,
         )
     )
-    await runtime.run_step(agents)
+    await runtime.run_step()
     published()
 
     from core.interfaces.perception import Broadcast, BroadcastType
@@ -247,7 +251,7 @@ async def test_step_view_read_models_carry_seq(container) -> None:
             severity=Severity.LOW,
         )
     )
-    await runtime.run_step(agents)
+    await runtime.run_step()
     payload = published()[0]
 
     # Live path (from_runtime_payload) — same data the WS observer feeds the FE.

@@ -183,8 +183,7 @@ export const api = {
     req<WorldGraph>(
       `/api/worlds/${id}/graph${step != null ? `?step=${step}` : ""}`,
     ),
-  // The whole cast as persisted at step 0 — stable for the world's life, unlike a
-  // StepView's agents, so stable things (character-skin dealing) key off this.
+  // Identities through the latest committed step. StepView supplies the displayed step's roster.
   agents: (id: string) => req<CharacterIdentity[]>(`/api/worlds/${id}/agents`),
   // The world's NPCs and places, fixed by setup.
   npcs: (id: string) => req<NpcIdentity[]>(`/api/worlds/${id}/npcs`),

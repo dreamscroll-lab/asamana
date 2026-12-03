@@ -1,15 +1,13 @@
 """Sparse narrative injections: the automatic LLM narrative editor.
 
 Design charter:
-- Only pacing + channel adaptation. Never mutates agent state; agents react to the perception
-  signals on their own.
-- No injection type enums: the LLM declares the channels (broadcast / message / object changes)
+- The editor can introduce a permanent background agent. The world owns its admission;
+  every character decides what to do through ordinary cognition.
+- For ordinary events the LLM declares the channels (broadcast / message / object changes)
   in its plan, possibly several at once.
-- Object changes go through ``WorldMutationChannel`` as ``Author.SYSTEM``, which only allows
-  putting a new entity down or changing / destroying an unheld entity on the ground. People and
-  what they hold are the human director's only (``engine/director.py``): an automatic LLM
-  must not overturn results an agent has a causal claim to. The permission exists so the world
-  follows what the editor's broadcasts say appeared or vanished.
+- Character introductions and object changes go through ``WorldMutationChannel`` as
+  ``Author.SYSTEM``. Changes to existing people and held items belong to the human director
+  (``engine/director.py``): the automated editor must respect agents' causal claims.
 - Delivery goes through the ``InjectionDispatcher`` shared with the director
   (``engine/injection.py``); a new communication pattern needs its own channel module first.
 - One rule path besides the LLM gate: cold places (``_MAX_COLD_HEAT``) skip the gate and the
@@ -24,16 +22,19 @@ from __future__ import annotations
 import asyncio
 import random
 from collections import Counter, deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Sequence
 
 from agent.personality import SECRET_LABEL
 from core.context import note_active_call_adoption
 from core.interfaces.directory import WorldDirectory
 from core.interfaces.entity import content_is_public
-from core.interfaces.llm import IndexedRef, LLMMessage, LLMRouter, LLMScene, coerce_bool, extract_json, output_budget
+from core.interfaces.llm import IndexedRef, LLMMessage, LLMRouter, LLMScene, extract_json, output_budget
 from core.interfaces.phenomenon import Phenomenon
 from core.interfaces.severity import Severity
+from agent.definition import AgentDefinition
 from core.interfaces.snapshot import SnapshotProvider, WorldSnapshot
 from core.prompts import (
     ABSOLUTE_TIME_RULE,
@@ -65,7 +66,7 @@ from engine.injection import (
     parse_message_spec,
 )
 from engine.world_mutation import (
-    EntityMutation, Mutation, SpawnMutation, parse_entity_mutation, parse_spawn,
+    EntityMutation, AddAgentMutation, Mutation, SpawnMutation, parse_entity_mutation, parse_spawn,
 )
 
 if TYPE_CHECKING:
@@ -102,7 +103,7 @@ _INJECTION_AIMS = """\
 # Read by the gate and the plan alike, beside the briefing block it explains.
 _INVENTORY_LEGEND = (
     "简报【角色】列出这个世界的全部人物;地点和地上的东西两份名单,加上简报【此外还有的】,"
-    "就是这个世界全部的地方和专门设下的东西。此外再没有别的人、地方和东西;寻常物件(桌椅、门窗之类)不在此列。"
+    "就是这个世界全部的地方和专门设下的东西。此外再没有别的人、地方和东西;寻常物件(桌椅、门窗之类)，通用基础设施（如电力、网络、交通等）不在此列。"
 )
 
 # Unoccupied places the plan menu may list on top of the occupied ones. A few elsewhere are
@@ -138,12 +139,29 @@ class _InjectionPlan:
     spawn: SpawnMutation | None = None
     alter: EntityMutation | None = None
     destroy: EntityMutation | None = None
+    add_agent: AddAgentMutation | None = None
     # The cold places this plan guides characters to; empty on the gate's path.
     guided_place_ids: tuple[str, ...] = ()
 
     @property
     def mutations(self) -> list[Mutation]:
-        return [m for m in (self.spawn, self.alter, self.destroy) if m is not None]
+        return [m for m in (self.spawn, self.alter, self.destroy, self.add_agent) if m is not None]
+
+
+GenerateCharacter = Callable[[str, str, str, list[tuple[str, str]]], Awaitable[AgentDefinition | None]]
+
+
+class InjectionDecision(StrEnum):
+    NONE = "none"
+    EVENT = "event"
+    INTRODUCE_CHARACTER = "introduce_character"
+
+
+@dataclass(frozen=True)
+class _GateDecision:
+    decision: InjectionDecision
+    name: str = ""
+    premise: str = ""
 
 
 @dataclass(frozen=True)
@@ -252,9 +270,7 @@ def _menu_places(
 
 
 class NarrativeEditor:
-    """Narrative pacing controller + channel adapter (see the module docstring's charter):
-    a rule gate + LLM gate decide whether to inject, the LLM writes the plan, and the shared
-    dispatcher delivers it."""
+    """Select an intervention, prepare it off-step and land it before perception."""
 
     def __init__(
         self,
@@ -264,12 +280,16 @@ class NarrativeEditor:
         dispatcher: InjectionDispatcher,
         directory: WorldDirectory,
         settings: NarrativeEditorSettings,
+        generate_character: GenerateCharacter | None = None,
+        remaining_agent_slots: Callable[[], int] | None = None,
     ) -> None:
         self.llm_router = llm_router
         self.snapshot_provider = snapshot_provider
         self._dispatcher = dispatcher
         self.directory = directory
         self.settings = settings
+        self._generate_character = generate_character
+        self._remaining_agent_slots = remaining_agent_slots
         self._ledger = InjectionLedger(Author.SYSTEM)
         # At most one background generation at a time: bounds cost and prevents quota races
         # (the ledger is written only at commit).
@@ -437,7 +457,7 @@ class NarrativeEditor:
         npc_locations: Mapping[str, str],
         *,
         guide: _Guide | None,
-    ) -> "_InjectionPlan | None":
+    ) -> _InjectionPlan | None:
         """Gate + generation, returning a plan or None. No side effects: committing lives in
         _commit_plan, keeping background execution apart from deterministic consumption.
         A ``guide`` skips the gate: the heat rule has already decided this beat happens."""
@@ -449,8 +469,28 @@ class NarrativeEditor:
             world_id, current_step, all_agents, agent_locations, space, entities, npc_locations,
             menu,
         )
-        if guide is None and not await self._passes_llm_check(world_time, narrative_summary, menu):
-            return None
+        if guide is None:
+            generate_character = self._generate_character
+            remaining = (
+                self._remaining_agent_slots()
+                if generate_character is not None and self._remaining_agent_slots is not None and menu.places else 0
+            )
+            gate = await self._decide_injection(world_time, narrative_summary, menu, remaining)
+            if gate.decision is InjectionDecision.NONE:
+                return None
+            if gate.decision is InjectionDecision.INTRODUCE_CHARACTER:
+                assert generate_character is not None
+                definition = await generate_character(
+                    gate.name, gate.premise, narrative_summary,
+                    [(place.place_id, row) for place, row in zip(menu.places, menu.place_rows)],
+                )
+                if definition is None:
+                    return None
+                name = definition.soul.name
+                return _InjectionPlan(
+                    narrative_desc=f"{name}登场了。", is_positive=None, broadcast=None, message=None,
+                    add_agent=AddAgentMutation(observation=f"{name}出现了。", definition=definition),
+                )
         return await self._generate_injection_plan(
             current_step=current_step,
             world_time=world_time,
@@ -463,7 +503,7 @@ class NarrativeEditor:
 
     async def _commit_plan(
         self,
-        plan: "_InjectionPlan",
+        plan: _InjectionPlan,
         current_step: int,
         all_agents: Mapping[str, "Agent"],
     ) -> CommittedInjection | None:
@@ -499,19 +539,20 @@ class NarrativeEditor:
         except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001 — shutdown cleanup swallows everything
             logger.debug("injection_generation_discarded_on_close", extra={"error": str(exc)})
 
-    async def _passes_llm_check(
+    async def _decide_injection(
         self,
         world_time: WorldTime,
         narrative_summary: str,
         menu: _Menu,
-    ) -> bool:
+        remaining: int,
+    ) -> _GateDecision:
         """Pacing gate: should the world make something happen on its own right now?
 
         Any gate failure means "don't inject": better to miss a beat than force in an unfounded
         injection.
         """
         system = f"""\
-【角色】你是开放世界叙事的节奏编辑,从第三方视角观察故事走向,判断此刻世界该不该发生一件带来重大改变的事。
+【角色】你是开放世界叙事的节奏编辑,从第三方视角观察故事走向,判断此刻是否需要介入，以及怎样介入才会让故事发生重大的变化。
 
 【输入说明】
 - {_RELATIONS_LEGEND}
@@ -519,19 +560,33 @@ class NarrativeEditor:
 - 「各地点」是此刻有人的地方和别处的几个地方,「地上的东西」是不在任何人手里、放在这些地方的东西。
 
 【任务】
-判断此刻是否需要给这个世界注入一件带来重大改变的事。它应当带来下面这类改变:
-{_INJECTION_AIMS}
-若故事正自然推进、人物已在自行把事情往前推,则不必干预;宁可不注入,也不要为了填空硬塞一件进来。
-对此刻的世界不痛不痒的事,就不要注入。
-人都围在一两处打转、别处却放着没人碰过的东西时,这些东西可能就是能借力的地方;但它们只帮你看清有没有
-可借力之处,不是注入的理由本身。
+根据此刻世界中的事实，在可选决定中选择一项：
+- {InjectionDecision.NONE}：不介入，什么都不做，让已有角色自行行动。
+- {InjectionDecision.EVENT}：注入一次事件，让故事发生重大的变化。
+- {InjectionDecision.INTRODUCE_CHARACTER}：让一名能自主决定和行动的配角登场，之后会自行行动并持续生活在世界里。
 
-【输出】严格输出 JSON,reason 在前、inject 在后,不要任何多余内容:
-{{"reason": "当前节奏处于什么状态、为何需要/不需要,不超过 40 字", "inject": true 或 false}}
+以下是值得干预的典型契机：
+{_INJECTION_AIMS}
+
+【约束】
+- 若故事正自然推进、人物已在自行把事情往前推,则不必干预;宁可不注入,也不要为了填空硬塞一件进来。
+- 对此刻的世界不痛不痒的事,就不要注入。
+- 人都围在一两处打转、别处却放着没人碰过的东西时,这些东西可能就是能产生重大变化，这个要结合上下文定，东西或地点本身不是介入的理由。
+- 一次事件足以改变处境时，优先考虑事件。
+- 判断配角登场时，人物名单描述的是当前已有的人物。近况中未经证实的说法不能视为既定事实。
+- 配角登场须与已有事实相容。说明为什么需要一个新的能自主行动的人、为什么需要一个在未来会持续生活在这个世界的新人，这个新人的出现能给这个世界带来什么重大的变化。
+- 先核对已有姓名、称谓与生死。禁止重复创建同一人、复活死者，或只为完成一次传话、提供一次答复而创建配角。
+
+【输出】
+严格输出 JSON。先写 reason（≤40 字）说明具体依据，再写 decision（本次可选决定中的一项）。
+仅 {InjectionDecision.INTRODUCE_CHARACTER} 另写 name（姓名，≤20 字，已明确姓名时沿用）和 premise（≤100 字，简述已有身份事实、此刻登场的缘由和眼前一事过去后仍成立的独立诉求）。
 """
+        allowed = tuple(InjectionDecision) if remaining > 0 else (InjectionDecision.NONE, InjectionDecision.EVENT)
+        options = "、".join(allowed)
         user = f"""\
 【输入】
 当前世界时间:{world_time.time_label}
+可选决定:{options}；本世界还可引入 {remaining} 名配角。
 
 各地点:
 {_bulleted(menu.place_rows)}
@@ -541,7 +596,7 @@ class NarrativeEditor:
 
 {narrative_summary}
 
-依上面说定的 JSON 格式判断（reason 在前、inject 在后），只输出 JSON、不写任何多余内容。"""
+依上面说定的字段，只输出 JSON。"""
         try:
             response = await self.llm_router.complete(
                 LLMScene.NARRATIVE_EDITOR,
@@ -549,28 +604,31 @@ class NarrativeEditor:
                     LLMMessage(role="system", content=system),
                     LLMMessage(role="user", content=user),
                 ],
-                # reason ≤40 chars (60) + inject (3) + 2-field structure (10); ~73 tok.
-                # Holds only while the prompt caps reason: truncation makes the gate silently say no.
-                max_tokens=output_budget(73),
+                # reason ≤40 + name ≤20 + premise ≤100 chars (240 tokens), enum + four keys (~25).
+                max_tokens=output_budget(265),
                 temperature=0.3,
-            json_mode=True,
+                json_mode=True,
             )
             data = extract_json(response.content)
         except Exception as exc:
             note_active_call_adoption(False, "unusable_payload")
             logger.warning("narrative_editor_gate_failed", extra={"error": str(exc)})
-            return False
-        inject = coerce_bool(data.get("inject"), False)
-        if "inject" not in data:
-            note_active_call_adoption(False, "missing_inject")
-        logger.debug(
-            "narrative_editor_gate",
-            extra={
-                "inject": inject,
-                "reason": str(data.get("reason") or "")[:120],
-            },
-        )
-        return inject
+            return _GateDecision(InjectionDecision.NONE)
+        try:
+            decision = InjectionDecision(data.get("decision"))
+        except ValueError:
+            note_active_call_adoption(False, "invalid_decision")
+            return _GateDecision(InjectionDecision.NONE)
+        if decision not in allowed:
+            note_active_call_adoption(False, "unavailable_decision")
+            return _GateDecision(InjectionDecision.NONE)
+        if decision is InjectionDecision.INTRODUCE_CHARACTER:
+            name, premise = data.get("name"), data.get("premise")
+            if isinstance(name, str) and name.strip() and isinstance(premise, str) and premise.strip():
+                return _GateDecision(decision, name.strip(), premise.strip())
+            note_active_call_adoption(False, "missing_character_premise")
+            return _GateDecision(InjectionDecision.NONE)
+        return _GateDecision(decision)
 
     async def _build_narrative_summary(
         self,
@@ -672,7 +730,7 @@ class NarrativeEditor:
         if main_lines:
             parts.append("主角:\n" + "\n".join(main_lines))
         if background:
-            parts.append(f"背景角色:{'、'.join(background)}")
+            parts.append(f"配角:{'、'.join(background)}")
         if others:
             parts.append(f"其他人:{'、'.join(others)}")
         if not parts:

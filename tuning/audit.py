@@ -28,6 +28,7 @@ from typing import Any
 
 from core.interfaces.llm import LLMProvider, LLMRouter, LLMScene
 from core.logging import get_logger
+from world.agent_definitions import snapshot_definitions
 from world.setup import WorldSetup
 from world.stored_config import StoredWorldConfig
 
@@ -165,9 +166,26 @@ async def run_audit(
     config_data = await container.snapshot.load_world_config(world_id)
     if step_zero is None or not step_zero.setup or config_data is None:
         raise ValueError(f"world {world_id!r} has no step-0 setup and world config to audit")
+    setup = WorldSetup.from_dict(step_zero.setup)
+    members_by_step: dict[int, tuple[str, ...]] = {}
+    definitions = {}
+    if selected - {"initialization"}:
+        committed = set(await container.snapshot.list_steps(world_id))
+        if steps is not None:
+            committed.intersection_update(steps)
+        latest = None
+        for step in sorted(committed - {0}):
+            snapshot = await container.snapshot.load(world_id, step)
+            if snapshot is None:
+                raise ValueError(f"Missing committed snapshot at step {step} for world {world_id!r}")
+            members_by_step[step] = tuple(snapshot.state.agents)
+            latest = snapshot
+        # Snapshots retain every committed agent, including the dead.
+        if latest is not None:
+            definitions = await snapshot_definitions(latest, setup.characters, container.snapshot)
     view = reconstruct_world(
-        world_id, setup=WorldSetup.from_dict(step_zero.setup),
-        world_config=StoredWorldConfig(config_data), trace_dir=trace_dir, steps=steps)
+        world_id, setup=setup, world_config=StoredWorldConfig(config_data), trace_dir=trace_dir,
+        members_by_step=members_by_step, definitions=definitions)
     if not view.per_agent and not view.init.get("key_figures"):
         raise ValueError(f"no usable traces for world {world_id!r} under {trace_dir}")
 
@@ -195,18 +213,24 @@ async def run_audit(
         _add("init", None, judge_scope(
             router, sc["initialization"], header=f"审查对象：{sc['initialization'].purpose}。",
             context_block=init_block(view), det_findings=check_relations(view), judge_scene=judge_scene))
-    if "multi_agent_multi_step" in selected:
+    if "multi_agent_multi_step" in selected and (
+        any(t.steps for t in view.per_agent.values()) or any(e["injections"] for e in view.world_sequence)
+    ):
         _add("mams", None, judge_scope(
             router, sc["multi_agent_multi_step"], header=f"审查对象：{sc['multi_agent_multi_step'].purpose}。",
             context_block=world_block(view), judge_scene=judge_scene))
     if "multi_agent_single_step" in selected:
         for step in step_ids:
+            if not view.cells_at(step):
+                continue
             _add("mass", step, judge_scope(
                 router, sc["multi_agent_single_step"],
                 header=f"审查对象：第 {step} 步 —— {sc['multi_agent_single_step'].purpose}。",
                 context_block=cross_agent_block(view, step), judge_scene=judge_scene))
     for aid in agent_ids:
         traj = view.per_agent[aid]
+        if not traj.steps:
+            continue
         if "single_agent_multi_step" in selected:
             _add("sams", aid, judge_scope(
                 router, sc["single_agent_multi_step"],

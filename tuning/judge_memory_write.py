@@ -56,7 +56,7 @@ _SYSTEM = (
 
 
 def _persona_lines(p: dict[str, Any], prefix: str = "  ") -> list[str]:
-    tier = "主角" if p.get("is_main_character") else "背景角色"
+    tier = "主角" if p.get("is_main_character") else "配角"
     traits = "、".join(p.get("core_traits") or []) or "—"
     out = [f"{prefix}{p.get('doer_name')}（{tier}；性格特点：{traits}）"]
     if p.get("core_values"):

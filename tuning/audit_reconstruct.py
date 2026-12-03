@@ -1,4 +1,4 @@
-"""Reconstruct a browsable audit view from a world's confirmed setup and persisted runtime traces.
+"""Reconstruct a browsable audit view from a world's confirmed setup, committed snapshots and traces.
 
 Auditing is post-hoc and offline: it reads the setup frozen into step 0 plus the ``LLMCallTrace``
 records already persisted in ``data/traces/<world_id>/`` (prompt + response + stage + agent_id +
@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent.definition import AgentDefinition
 from core.interfaces.llm import LLMScene, extract_json_object
 from core.interfaces.trace import BeatKind, LLMCallTrace, stage_sort_key
 from core.interfaces.world_config import WorldConfig
@@ -255,9 +256,10 @@ class WorldAuditView:
     per_step: dict[int, dict[str, list[StageCall]]]
     world_sequence: list[dict[str, Any]]
     agent_names: dict[str, str]
+    personas: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def cells_at(self, step: int) -> list[tuple[str, str, AgentStepView]]:
-        """Every body present this step → (agent_id, name, its cell).
+        """Members with recorded evidence this step → (agent_id, name, its cell).
 
         All three per-step scopes take their cells from here (mass per character, mams per step ×
         character, the world sequence) rather than each digging through ``per_agent``. With two ways to
@@ -576,8 +578,8 @@ def _fold_action(s: dict[str, Any], c: StageCall, out: dict, agent_name: str) ->
         _append(s, "results", {**whose, **fields})
 
 
-def _build_init(setup: WorldSetup, world_config: WorldConfig) -> tuple[dict[str, Any], dict[str, str]]:
-    """Assemble the initialization view + an agent_id→name map from the world's confirmed setup.
+def _build_init(setup: WorldSetup, world_config: WorldConfig) -> dict[str, Any]:
+    """Assemble the initialization view from the world's confirmed setup.
 
     The setup frozen into step 0 is the world that ran. Don't read the build's raw LLM responses
     instead: the build normalizes, fills in and drops fields after them (hidden needs get their
@@ -652,7 +654,7 @@ def _build_init(setup: WorldSetup, world_config: WorldConfig) -> tuple[dict[str,
             for d in setup.characters
         ],
     }
-    return init, names
+    return init
 
 
 # ---------------------------------------------------------------------------
@@ -665,53 +667,48 @@ def reconstruct_world(
     setup: WorldSetup,
     world_config: WorldConfig,
     trace_dir: str = "data/traces",
-    steps: list[int] | None = None,
+    members_by_step: dict[int, tuple[str, ...]],
+    definitions: dict[str, AgentDefinition],
 ) -> WorldAuditView:
     """Read a world's traces and reshape them for the audit judges.
 
     ``setup`` / ``world_config`` are the world as confirmed (step 0's setup and the persisted map):
-    the initialization view is built from them. ``steps`` (optional) restricts the single/multi-step
-    views to a subset.
+    the initialization view is built from them. Committed snapshots determine membership;
+    traces supply only the evidence for those members.
     """
+    init = _build_init(setup, world_config)
+    if not members_by_step:
+        return WorldAuditView(world_id=world_id, init=init, per_agent={}, per_step={}, world_sequence=[], agent_names={})
+
     sink = BufferedJsonlTraceSink(base_dir=trace_dir)
-    all_calls = sink.read_calls(world_id)
-
-    init, names = _build_init(setup, world_config)
-
     world_times = {
         s.step: WorldTimeView.from_payload(s.world_time).label
         for s in sink.read_step_summaries(world_id)
     }
-    step_ids = steps if steps is not None else sink.list_steps(world_id)
-    step_set = set(step_ids)
-
-    per_agent: dict[str, AgentTrajectory] = {}
-    per_step: dict[int, dict[str, list[StageCall]]] = {}
-
-    def _trajectory(aid: str) -> AgentTrajectory:
-        traj = per_agent.get(aid)
-        if traj is None:
-            traj = per_agent[aid] = AgentTrajectory(agent_id=aid, name=names.get(aid, aid))
-        return traj
+    per_step: dict[int, dict[str, list[StageCall]]] = {
+        step: {aid: [] for aid in members} for step, members in members_by_step.items()
+    }
+    names = {aid: d.soul.name for aid, d in definitions.items()}
+    per_agent = {aid: AgentTrajectory(agent_id=aid, name=name) for aid, name in names.items()}
 
     # Beats: an agent's go into its cell; a world-level one (an injection landing) into the step's skeleton.
     agent_beats: dict[tuple[str, int], list[StageBeat]] = {}
     injections: dict[int, list[dict[str, Any]]] = {}
     for b in sink.read_beats(world_id):
-        if b.step not in step_set:
+        if b.step not in per_step:
             continue
         if b.agent_id:
+            if b.agent_id not in per_step[b.step]:
+                continue
             agent_beats.setdefault((b.agent_id, b.step), []).append(
                 StageBeat(stage=b.stage, kind=b.beat_kind, payload=b.payload, extra=b.extra or {}))
-            per_step.setdefault(b.step, {}).setdefault(b.agent_id, [])
-            _trajectory(b.agent_id)
         elif b.beat_kind == BeatKind.INJECTION.value:
             injections.setdefault(b.step, []).append(b.payload)
 
-    for c in all_calls:
-        if c.step is None or c.step not in step_set:
+    for c in sink.read_calls(world_id):
+        if c.step not in per_step:
             continue
-        if c.scene == _INTENT_SCENE or not c.agent_id:
+        if c.scene == _INTENT_SCENE or c.agent_id not in per_step[c.step]:
             continue
         sc = StageCall(
             stage=c.stage, scene=c.scene, prompt=c.prompt_messages,
@@ -723,20 +720,16 @@ def reconstruct_world(
         # initiator's agent_id, so the target's fact is missing from its action stage. Fix that in the
         # trace layer, not here. Meanwhile the audit falls back to feedback_action_actual (attached under
         # this agent by the feedback call); once the trace is fixed the fallback stops firing on its own.
-        per_step.setdefault(c.step, {}).setdefault(c.agent_id, []).append(sc)
-        _trajectory(c.agent_id)
+        per_step[c.step][c.agent_id].append(sc)
 
     # Fold each agent's calls into AgentStepViews ordered by step. Arrival order is the true order within
     # a step; stage order is only for aligning the display with the cognition loop, not for inferring what came first.
-    agent_step_calls: dict[str, dict[int, list[StageCall]]] = {}
-    for step, by_agent in per_step.items():
-        for aid, calls in by_agent.items():
-            agent_step_calls.setdefault(aid, {})[step] = calls
-    for aid, by_step in agent_step_calls.items():
-        traj = per_agent[aid]
-        for step in sorted(by_step):
-            arrived = by_step[step]
+    for step, by_agent in sorted(per_step.items()):
+        for aid, arrived in by_agent.items():
             beats = agent_beats.get((aid, step), [])
+            if not arrived and not beats:
+                continue
+            traj = per_agent[aid]
             traj.steps.append(AgentStepView(
                 step=step, world_time=world_times.get(step, ""),
                 calls=sorted(arrived, key=lambda c: stage_sort_key(c.stage)),
@@ -748,7 +741,7 @@ def reconstruct_world(
     # Agents' cells aren't copied here (see cells_at).
     world_sequence = [
         {"step": step, "world_time": world_times.get(step, ""), "injections": injections.get(step, [])}
-        for step in sorted(step_set)
+        for step in sorted(per_step)
     ]
 
     return WorldAuditView(
@@ -758,4 +751,6 @@ def reconstruct_world(
         per_step=per_step,
         world_sequence=world_sequence,
         agent_names=names,
+        personas={aid: {**d.soul_data, "importance": d.tier.value, "long_term_goals": d.long_term_goals}
+                  for aid, d in definitions.items()},
     )

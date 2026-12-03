@@ -2,8 +2,8 @@
 
 Validates the two author-layer paths (the two NARRATIVE_EDITOR LLM calls in engine/narrative_editor.py):
 
-- kind=gate — `_passes_llm_check` (the pacing gate). Deterministic checks: the raw verdict is
-  valid JSON, reason is non-empty (reason-first), inject is a bool, and the briefing/prompt has
+- kind=gate — `_decide_injection` (the pacing gate). Deterministic checks: the raw verdict is
+  valid JSON, reason is non-empty (reason-first), decision matches the parsed branch, and the briefing/prompt has
   no step or id leak. The LLM judge scores pacing judgment quality.
 - kind=plan — `_generate_injection_plan` (event generation). Deterministic checks: a valid event
   comes out (at least one channel), reason/narrative_desc are non-empty, severity/urgency/
@@ -27,6 +27,7 @@ from core.interfaces.llm import LLMProvider, LLMScene, extract_json
 from core.interfaces.severity import Severity
 from core.interfaces.urgency import Urgency
 from core.logging import get_logger
+from engine.narrative_editor import InjectionDecision
 from world.initializer import WorldInitializer
 from tuning.dry_run import isolate_container
 
@@ -48,13 +49,14 @@ def _check_gate(outputs: dict, raw: dict | None) -> list[str]:
     if not isinstance(raw, dict):
         v.append("门原始输出非合法 JSON(extract_json 失败)")
         return v
-    if "inject" not in raw or not isinstance(raw.get("inject"), bool):
-        v.append(f"门缺少合法 inject 布尔字段(得到 {raw.get('inject')!r})")
+    decision = raw.get("decision")
+    if decision not in tuple(InjectionDecision):
+        v.append(f"门缺少合法 decision 字段(得到 {decision!r})")
     reason = str(raw.get("reason", "")).strip()
     if not reason:
         v.append("门缺少 reason(reason-first 契约)")
-    if outputs.get("inject") is None:
-        v.append("门未产出 inject 解析结果")
+    if outputs.get("decision") != decision:
+        v.append("门没有采用模型选择的分支")
     return v
 
 

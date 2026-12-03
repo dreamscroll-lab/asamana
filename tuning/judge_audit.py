@@ -481,7 +481,7 @@ def init_block(view: WorldAuditView) -> str:
         # Give the tier (main/background): this audit judges whether there are detached, interchangeable
         # characters unrelated to the core tension, and a background character needn't carry the main plot.
         # Without the tier, the judge measures everyone with the same ruler.
-        tier = "主角" if f.get("importance") == "main" else "背景角色"
+        tier = "主角" if f.get("importance") == "main" else "配角"
         # Where they stand at the start: like the placement of things and errand-runners, a build-time
         # opening fact. Judging whether placement fits their situation, and whether the factions start
         # crowded together or each in their own place, needs it; without it the initialization audit sees
@@ -698,9 +698,7 @@ def agent_step_block(view: WorldAuditView, aid: str, sv: AgentStepView) -> str:
     input the engine declared, not the rendered prompt text. The persona baseline is given once at the
     top: it's an input to every beat too, and repeating it per beat is just noise.
     """
-    traj = view.per_agent.get(aid)
-    name = traj.name if traj else view.agent_names.get(aid, aid)
-    kf = {str(f.get("name")): f for f in view.init.get("key_figures", []) if isinstance(f, dict)}
+    name = view.agent_names[aid]
     sps = view.init.get("seconds_per_step")
     lines = [f"角色：{name}　｜　第 {sv.step} 步（{sv.world_time}）",
              "（逐拍审查「这一拍拿到了什么 → 它输出了什么」；只判忠实度，不判故事好坏。"
@@ -715,7 +713,7 @@ def agent_step_block(view: WorldAuditView, aid: str, sv: AgentStepView) -> str:
     lines.extend(_legend_lines("关系", "情绪", "需求", "外部压力", "时间", "目标状态", "关系走向",
                                sps=sps, extra=_action_type_block() + _deed_block() + _beat_legend()))
     lines.append(_sub_sep("人设基线（每一拍共同的输入；据此判自称的身份 / 关系有没有出处）"))
-    lines.extend(_persona_baseline_lines(name, kf.get(name, {}), _personas_by_id(view).get(aid) or {}))
+    lines.extend(_persona_baseline_lines(name, view.personas.get(aid, {})))
     units = sass_units(sv)
     # Read off the step-start beats themselves: a step that is all settlement isn't split into
     # phases, so the summary can't say which part was the settlement. Weighing whether to stop is
@@ -762,11 +760,6 @@ def agent_step_block(view: WorldAuditView, aid: str, sv: AgentStepView) -> str:
     return "\n".join(lines)
 
 
-def _personas_by_id(view: WorldAuditView) -> dict[str, dict]:
-    return {p["agent_id"]: p for p in view.init.get("personas", [])
-            if isinstance(p, dict) and p.get("agent_id")}
-
-
 def agent_trajectory_block(view: WorldAuditView, aid: str) -> str:
     """Single agent · multi step: a compact summary of the agent's full cognition chain + state changes per step (scored as a whole).
 
@@ -779,21 +772,14 @@ def agent_trajectory_block(view: WorldAuditView, aid: str) -> str:
     up the tokens (unlike sass's per-stage full fields).
     """
     traj = view.per_agent[aid]
-    kf = {str(f.get("name")): f for f in view.init.get("key_figures", []) if isinstance(f, dict)}
-    persona = _personas_by_id(view).get(aid) or {}
-    k = kf.get(traj.name, {})
     sps = view.init.get("seconds_per_step")  # convert estimated_steps to natural durations (the narrative layer has no "step")
-    # How many steps the world ran vs which steps he had cognition/actions in: both numbers are needed.
-    # With only the latter, someone idle most of the time reads as "the window was this short", and
-    # arc / pacing / repetition get misjudged (in the missing steps he was neither scheduled nor had an
-    # action settle; nothing happened, it's not missing data).
-    span = len(view.world_sequence) or len(traj.steps)
-    lines = [f"角色：{traj.name}　｜　世界共 {span} 步，其中他有认知 / 行动的是下列 "
-             f"{len(traj.steps)} 步（整段审查，逐步小结；未列出的步他既未被调度、也无行动结算）"]
+    member_steps = sum(aid in members for members in view.per_step.values())
+    lines = [f"角色：{traj.name}　｜　审查范围内世界共 {len(view.world_sequence)} 步，其中该角色存在于 "
+             f"{member_steps} 步，有认知 / 行动记录的是下列 {len(traj.steps)} 步（整段审查，逐步小结）"]
     lines.extend(_cell_legend_lines(sps))
     # Persona baseline (full): identity + personality/values/self-image/life goal/background/hard constraints/long-term ambitions, to judge drift from persona and growth.
     lines.append(_sub_sep("人设基线（逐步若无『长期目标调整』则不变；据此判是否偏离人设、有无成长）"))
-    lines.extend(_persona_baseline_lines(traj.name, k, persona))
+    lines.extend(_persona_baseline_lines(traj.name, view.personas.get(aid, {})))
 
     # Iterate per step over the same per-(agent, step) rendering (shared with mass via _step_lines).
     for sv in traj.steps:
@@ -802,7 +788,7 @@ def agent_trajectory_block(view: WorldAuditView, aid: str) -> str:
     return "\n".join(lines)
 
 
-def _persona_baseline_lines(name: str, k: dict[str, Any], persona: dict[str, Any]) -> list[str]:
+def _persona_baseline_lines(name: str, persona: dict[str, Any]) -> list[str]:
     """Persona baseline: identity (name/tier/role/age/gender) + personality/values/self-image/life goal/background/hard constraints/long-term ambitions.
 
     Single source of truth: rendered once at the top for sams (single agent) and once per character
@@ -810,9 +796,9 @@ def _persona_baseline_lines(name: str, k: dict[str, Any], persona: dict[str, Any
     reversal is reasonable (whether "persecuting a teammate" is abrupt depends on each agent's stance
     and faction). Shared by both, so it can't drift.
     """
-    tier = "主角" if k.get("importance") == "main" else "背景角色"
-    lines = [f"  {name}（{tier}）　{k.get('role') or persona.get('role') or ''}　"
-             f"{k.get('age')}岁　{k.get('gender') or ''}"]
+    tier = "主角" if persona.get("importance") == "main" else "配角"
+    lines = [f"  {name}（{tier}）　{persona.get('role') or ''}　"
+             f"{persona.get('age', '')}岁　{persona.get('gender') or ''}"]
     if persona.get("core_traits"):
         lines.append(f"  性格特点：{_join(persona['core_traits'])}")
     if persona.get("core_values"):
@@ -1267,17 +1253,15 @@ def cross_agent_block(view: WorldAuditView, step: int) -> str:
     """
     cells = view.cells_at(step)
     wt = next((e.get("world_time", "") for e in view.world_sequence if e.get("step") == step), "")
-    names = "、".join(name for _, name, _ in cells) or "（无）"
-    lines = [f"第 {step} 步（{wt}）·在场角色：{names}",
+    names = "、".join(view.agent_names[aid] for aid in view.per_step[step]) or "（无）"
+    lines = [f"第 {step} 步（{wt}）·世界角色：{names}",
              "（审查同一步内各角色**之间**的交互是否真正改变关系/信息/世界状态，还是空转寒暄、流于形式）"]
     sps = view.init.get("seconds_per_step")
     lines.extend(_cell_legend_lines(sps))
-    kf = {str(f.get("name")): f for f in view.init.get("key_figures", []) if isinstance(f, dict)}
-    personas = _personas_by_id(view)
     for aid, name, sv in cells:
         lines.append(_sub_sep(f"角色 {name}"))
         # Persona baseline (shared with sams): the judge needs each agent's stance/faction/personality to judge whether interactions are OOC and relation reversals abrupt.
-        lines.extend(_persona_baseline_lines(name, kf.get(name, {}), personas.get(aid) or {}))
+        lines.extend(_persona_baseline_lines(name, view.personas.get(aid, {})))
         lines.extend(_step_lines(sv, name=name, sps=sps))  # shares the sams rendering
     return "\n".join(lines)
 
@@ -1546,19 +1530,19 @@ def world_block(view: WorldAuditView) -> str:
     lines.extend(_legend_lines("关系", "情绪", "时间", sps=init.get("seconds_per_step"),
                                extra=_action_type_block()))
     # Persona baseline (shared with sams/mass): to judge OOC / the dead reappearing / everyone going their own way; long-term ambitions = convergence target.
-    kf = {str(f.get("name")): f for f in init.get("key_figures", []) if isinstance(f, dict)}
-    personas = _personas_by_id(view)
     lines.append(_sub_sep("人设基线（判是否 OOC / 死者复现 / 各行其是；长期目标=朝其收敛的靶子）"))
     for i, (aid, name) in enumerate(view.agent_names.items()):
         if i:  # dotted separator between agents' personas so boundaries are clear (this section has no character header; without it they run together)
             lines.append("  ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈")
-        lines.extend(_persona_baseline_lines(name, kf.get(name, {}), personas.get(aid) or {}))
+        lines.extend(_persona_baseline_lines(name, view.personas.get(aid, {})))
     # Cross-step evolution sequence: per step, events + one block per agent (action/outcome/result/own changes) + relation changes (between agents).
     lines.append(_sub_sep("跨步演化序列（审查整体叙事：收敛 / 弧线 / 涌现 / 有效性 / 世界观）"))
     sps = view.init.get("seconds_per_step")  # convert the decision's estimated duration (the narrative layer has no "step")
     prior_rel: dict[str, dict[str, tuple[float, float]]] = {}  # track relation values across steps to diff out changes between agents
     for entry in view.world_sequence:
         lines.append(_step_sep(entry["step"], entry.get("world_time")))
+        members = view.per_step.get(entry["step"], {})
+        lines.append("  世界角色：" + "、".join(view.agent_names[aid] for aid in members))
         # World pressure (meta, a scheduling signal) isn't injected: it isn't something that happens in the world, and it distracts the director (a deliberate decision).
         for ev in entry.get("injections", []):  # external variables actually injected into the world (e.g. a secret letter); narrative-level, so make them prominent
             if isinstance(ev, dict) and (ev.get("message") or ev.get("narrative_desc")):

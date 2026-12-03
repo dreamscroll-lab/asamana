@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping
 
 from agent.agent import AgentStepPlan, snapshot_agent_state
 from agent.decision import DecisionStatus
@@ -43,16 +43,15 @@ from engine.presence import attach_presence
 from engine.clock import GlobalClock, WorldTime
 from engine.cognition_maintenance import CognitionMaintenance
 from engine.environment import IN_TRANSIT, UNPLACED, EnvironmentSystem
-from engine.narrative_editor import NarrativeEditorSettings, NarrativeEditor
+from engine.narrative_editor import NarrativeEditor
 from engine.event_seq import EventSequencer
 from engine.step_record import action_events, broadcast_events, injection_events, message_events
 from engine.arbiter import ArbitratedAction, ExecutionArbiter
 from engine.death_handler import DeathHandler
 from engine.director import DirectorChannel
-from engine.injection import Author, InjectionDispatcher, serialize_injection
+from engine.injection import Author, serialize_injection
 from engine.intervention_receipt import build_receipt
 from engine.executors.base import ActionExecutionState, action_semantics, participant_action_desc
-from engine.world_mutation import WorldMutationChannel
 from engine.execution_processor import ExecutionProcessor
 from engine.interrupt_coordinator import InterruptCoordinator
 from engine.executors.movement import arrival_view, transit_view
@@ -61,7 +60,6 @@ from engine.message_system import MessageDelivery, MessageSystem
 from engine.npc_runner import NpcRunner
 from engine.run_control import RunController, StepWithdrawn
 from engine.scheduler import AgentScheduler, StepExecutionPlan
-from core.interfaces.llm import LLMRouter
 from engine.world_pressure import WorldPressureEvaluator
 if TYPE_CHECKING:
     from agent.agent import Agent
@@ -105,18 +103,19 @@ class NarrativeRuntime:
         scheduler: AgentScheduler,
         environment: EnvironmentSystem,
         message_system: MessageSystem,
-        narrative_editor_settings: NarrativeEditorSettings,
+        narrative_editor: NarrativeEditor,
+        director: DirectorChannel,
+        processor: ExecutionProcessor,
         snapshot_provider: SnapshotProvider,
         event_bus: NarrativeEventBus,
         broadcast_channel: BroadcastChannel,
         directory: WorldDirectory,
-        executor_registry: ActionExecutorRegistry | None = None,
+        executor_registry: ActionExecutorRegistry,
         maintenance: CognitionMaintenance | None = None,
         pressure_evaluator: WorldPressureEvaluator | None = None,
-        llm_router: LLMRouter,
         trace_sink: TraceSink | None = None,
         start_event_seq: int = 0,
-        landed_injections: Iterable[Mapping[str, Any]] = (),
+        agents: dict[str, Agent],
     ) -> None:
         self._world_id = world_id
         self._clock = clock
@@ -127,11 +126,7 @@ class NarrativeRuntime:
         self._event_bus = event_bus
         self._broadcast_channel = broadcast_channel
         self._directory = directory
-        # Empty by default: arbitration skips an action type with no executor. Pass
-        # build_default_registry() for real routing.
-        self._executor_registry: ActionExecutorRegistry = (
-            executor_registry if executor_registry is not None else ActionExecutorRegistry()
-        )
+        self._executor_registry = executor_registry
         self._maintenance = maintenance if maintenance is not None else CognitionMaintenance()
         self._pressure_evaluator = pressure_evaluator
         self._trace_sink = trace_sink
@@ -144,16 +139,10 @@ class NarrativeRuntime:
         # caller can bypass it.
         self._running: bool = False
         self._step_in_progress: bool = False
+        self._last_committed_step = clock.current_step
         self._uncommitted_steps = 0
         self._event_seqs = EventSequencer(start_seq=start_event_seq)
-        # Advances ongoing executions (tick) and lands completions/feedback; the main sweep,
-        # death teardown and interrupts all land through it. Shares the same executor_registry.
-        self._processor = ExecutionProcessor(
-            executor_registry=self._executor_registry,
-            environment=self._environment,
-            message_system=self._message_system,
-            directory=self._directory,
-        )
+        self._processor = processor
         # Concurrency arbitration (planned_steps → arbitration map). Shares the same
         # executor_registry the runtime mutates elsewhere.
         self._arbiter = ExecutionArbiter(
@@ -196,39 +185,9 @@ class NarrativeRuntime:
             world_id=self._world_id,
             seconds_per_step=self._clock.config.seconds_per_step,
         )
-        # The two authors share one dispatcher → one mutation channel (per-author permissions
-        # checked inside). Built here because the channel must share this runtime's processor:
-        # moving someone tears down the execution this runtime ticks, which a processor on
-        # another registry can't do.
-        mutations = WorldMutationChannel(
-            environment=self._environment,
-            processor=self._processor,
-            seconds_per_step=self._clock.config.seconds_per_step,
-        )
-        dispatcher = InjectionDispatcher(
-            broadcast_channel=self._broadcast_channel,
-            message_system=self._message_system,
-            mutation_channel=mutations,
-            environment=self._environment,
-            directory=self._directory,
-        )
-        self._narrative_editor = NarrativeEditor(
-            llm_router=llm_router,
-            snapshot_provider=self._snapshot_provider,
-            dispatcher=dispatcher,
-            directory=self._directory,
-            settings=narrative_editor_settings,
-        )
-        self._director = DirectorChannel(
-            llm_router=llm_router,
-            dispatcher=dispatcher,
-            directory=self._directory,
-        )
-        # Both get the same history and each keeps only its own (separate ledgers, see
-        # engine/injection.py).
-        fired = list(landed_injections)
-        self._narrative_editor.restore_state(fired)
-        self._director.restore_state(fired)
+        self._agents = agents
+        self._narrative_editor = narrative_editor
+        self._director = director
 
     @property
     def director(self) -> DirectorChannel:
@@ -296,7 +255,6 @@ class NarrativeRuntime:
 
     async def run(
         self,
-        agents: List[Agent],
         *,
         total_steps: int,
         controller: "RunController | None" = None,
@@ -322,7 +280,7 @@ class NarrativeRuntime:
                     await controller.wait_if_paused()
                     if controller.stop_requested:
                         break
-                results.append(await self.run_step(agents))
+                results.append(await self.run_step())
                 step_index += 1
         finally:
             # Don't close the narrative editor here: generation spans steps (started at N, consumed
@@ -334,7 +292,7 @@ class NarrativeRuntime:
             # writes. Worker failures are already swallowed (Rule 1); gather isolates one
             # aclose failure from the rest.
             await asyncio.gather(
-                *(agent.memory_system.aclose() for agent in agents),
+                *(agent.memory_system.aclose() for agent in self._agents.values()),
                 return_exceptions=True,
             )
             # Drain fire-and-forget trace flushes (errors are swallowed inside the sink).
@@ -364,21 +322,20 @@ class NarrativeRuntime:
         """Whether this step's traces can still receive arbitration and execution annotations."""
         return self._step_in_progress
 
-    async def run_step(self, agents: List[Agent]) -> RuntimeStepResult:
+    async def run_step(self) -> RuntimeStepResult:
         if self._step_in_progress:
             raise ValueError(f"World {self._world_id!r} already has a step in progress.")
         self._step_in_progress = True
         try:
-            return await self._run_step(agents)
+            return await self._run_step(self._agents)
         finally:
             self._step_in_progress = False
 
-    async def _run_step(self, agents: List[Agent]) -> RuntimeStepResult:
+    async def _run_step(self, agents_dict: dict[str, Agent]) -> RuntimeStepResult:
         step_start = time.perf_counter()
-        agents_dict = {agent.agent_id: agent for agent in agents}
         # Sample the living set before any tick/decay/commit: death handling finds new deaths as
         # "alive at step start ∧ dead at step end", whatever the lethal source.
-        pre_step_active = {a.agent_id for a in agents if a.is_active}
+        pre_step_active = {a.agent_id for a in agents_dict.values() if a.is_active}
         world_time = self._clock.tick()
         step = world_time.step
         # Step-wide log context; gathered child tasks copy it and observe_stage() layers
@@ -389,7 +346,7 @@ class NarrativeRuntime:
             extra={
                 "world_id": self._world_id,
                 "step": step,
-                "agent_count": len(agents),
+                "agent_count": len(agents_dict),
             },
         )
         self._environment.begin_step(step=step, world_time=world_time)
@@ -398,7 +355,7 @@ class NarrativeRuntime:
         # Self-limiting conditions expire here, before agent_spatials is built (not in the
         # step-end maintenance), or someone who woke up would look restrained for a step. No
         # ambient or memory write: code writing "he slowly came to" would add drama.
-        for agent in agents:
+        for agent in agents_dict.values():
             agent.expire_condition(step)
         # The broadcast channel is a deliver_step queue, so it needs no clearing; collect()
         # below dequeues this step's due broadcasts.
@@ -442,6 +399,9 @@ class NarrativeRuntime:
                 "location_label": committed.record.location_label,
                 "dispatched_to": committed.record.dispatched_to,
             }, world_id=self._world_id, step=step)
+        # Admission lands before perception and scheduling. A newborn can also die this step.
+        agents = list(agents_dict.values())
+        pre_step_active.update(a.agent_id for a in agents if a.is_active)
         # Reap whoever an injection just killed, before anything acts this step: otherwise the
         # dead keep ticking their actions, get interrupt calls and complete talks until the
         # step-end pass. Taken out of pre_step_active so that pass doesn't wrap them up twice.
@@ -707,6 +667,11 @@ class NarrativeRuntime:
                 )
             serialized_events.append(payload)
         displaced_ids = {aid for injection in injections for aid in injection.displaced_ids}
+        # An agent first visible after a missed commit belongs to the snapshot that actually lands.
+        if self._uncommitted_steps:
+            for agent in agents_dict.values():
+                if agent.created_step > self._last_committed_step:
+                    agent.created_step = step
         agent_records_now = self._agent_records(agents_dict, displaced_ids=displaced_ids)
         # The way each mover walked, by initiator; it belongs to the beat his MOVE ended.
         routes = {
@@ -802,6 +767,7 @@ class NarrativeRuntime:
                     extra={"world_id": self._world_id, "step": step, "error": str(exc)},
                 )
         if committed and snapshot is not None:
+            self._last_committed_step = step
             self._uncommitted_steps = 0
             self._actor.commit_thread(len(snapshot.actor_thread))
             # Live observers get the very record that was saved, so live and replay read one shape.

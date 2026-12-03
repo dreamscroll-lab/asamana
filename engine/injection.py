@@ -4,8 +4,8 @@ The world has two authors with completely asymmetric permissions:
 
 - ``NarrativeEditor`` (``engine/narrative_editor.py``): the automated LLM narrative editor, bound by its design
   charter. It has a pacing gate and a quota, can only grow injections out of the narrative brief, only adds
-  pressure and never resolves anything, and through ``WorldMutationChannel`` can only touch
-  unheld things lying on the ground.
+  pressure and never resolves anything. Through ``WorldMutationChannel`` it can introduce a
+  background character, place a thing, or touch an unheld thing on the ground.
 - ``DirectorChannel`` (``engine/director.py``): the human director, bound by none of those, who
   can change any world state of people and things through the same ``WorldMutationChannel``.
 
@@ -81,6 +81,7 @@ class InjectionRecord:
     # today; keep it in mind when adding new readers.
     directive_text: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    added_agent_id: str | None = None
 
 
 def serialize_injection(record: InjectionRecord) -> dict[str, Any]:
@@ -104,6 +105,7 @@ def serialize_injection(record: InjectionRecord) -> dict[str, Any]:
         "authored_by": record.authored_by.value,
         "directive_text": record.directive_text,          # author-layer text; never in a prompt
         "metadata": dict(record.metadata),
+        **({"added_agent_id": record.added_agent_id} if record.added_agent_id is not None else {}),
     }
 
 
@@ -176,6 +178,7 @@ def restore_injection_records(landed_injections: Iterable[Mapping[str, Any]]) ->
                 authored_by=authored_by,
                 directive_text=str(payload.get("directive_text") or ""),
                 metadata=dict(payload.get("metadata") or {}),
+                added_agent_id=payload.get("added_agent_id"),
             )
         )
     restored.sort(key=lambda r: r.triggered_step)
@@ -352,14 +355,16 @@ class InjectionDispatcher:
         touched: list[str] = []
         displaced: list[str] = []
         observations: list[Observed] = []
-        live = dict(agents)
+        added_agent_id: str | None = None
 
         for mutation in mutations:
             # The channel reports whom it reached. Don't guess via getattr("body_id"):
             # EntityMutation has no such field, so a torn letter would report "reached nobody".
-            outcome = await self._mutations.apply(mutation, step=step, agents=live, author=author)
+            outcome = await self._mutations.apply(mutation, step=step, agents=agents, author=author)
             if outcome is None:
                 continue
+            if outcome.added_agent_id is not None:
+                added_agent_id = outcome.added_agent_id
             dispatched.add("mutation")
             touched.extend(outcome.reached)
             displaced.extend(outcome.displaced)
@@ -383,7 +388,7 @@ class InjectionDispatcher:
             # table perception delivers by: the agent's own record lags while he travels.
             touched.extend(BroadcastChannel.audience(published, {
                 aid: self._environment.get_body_location(aid)
-                for aid, agent in live.items() if agent.is_active
+                for aid, agent in agents.items() if agent.is_active
             }))
 
         if message is not None and message.recipients:
@@ -424,9 +429,10 @@ class InjectionDispatcher:
             is_positive=is_positive,
             dispatched_to=sorted(dispatched),
             affected_names=[self._directory.agent_name(aid) for aid in target_ids],
-            location_label=self._location_label(broadcast, mutations),
+            location_label=self._location_label(broadcast, mutations, added_agent_id=added_agent_id),
             authored_by=author,
             directive_text=directive_text,
+            added_agent_id=added_agent_id,
         )
         logger.info(
             "injection_committed",
@@ -445,12 +451,13 @@ class InjectionDispatcher:
         )
 
     def _location_label(
-        self, broadcast: BroadcastSpec | None, mutations: Sequence["Mutation"],
+        self, broadcast: BroadcastSpec | None, mutations: Sequence["Mutation"], *, added_agent_id: str | None,
     ) -> str | None:
-        """Where this tick lands: the broadcast's location, else the first new thing's place."""
+        """Prefer the added agent's location, then the broadcast scope, then the first spawn."""
         from engine.world_mutation import SpawnMutation  # circular at module level
 
-
+        if added_agent_id is not None:
+            return self._directory.location_name(self._environment.get_body_location(added_agent_id))
         if broadcast is not None and broadcast.location_scope:
             return self._directory.location_name(broadcast.location_scope)
         spawn = next((m for m in mutations if isinstance(m, SpawnMutation)), None)

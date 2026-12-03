@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.interfaces.llm import LLMProvider, LLMResponse, LLMRouter, LLMScene
-from core.interfaces.snapshot import WorldSnapshot
+from core.interfaces.snapshot import WorldSnapshot, WorldState
 from providers.snapshot.in_memory import InMemorySnapshotProvider
 from tuning.audit_checks import check_relations
 from tuning.audit_metrics import SCOPES, weighted_total
@@ -89,16 +89,25 @@ _WORLD_CONFIG = {"places": {"north_camp": {"place_id": "north_camp", "name": "�
                             "west_field": {"place_id": "west_field", "name": "城西空地"}}}
 
 
-def _view(trace_dir: str, steps: list[int] | None = None, setup: dict | None = None) -> WorldAuditView:
+def _view(trace_dir: str, steps: tuple[int, ...] = (1,)) -> WorldAuditView:
+    setup = WorldSetup.from_dict(_SETUP)
+    definitions = {definition.agent_id: definition for definition in setup.characters}
     return reconstruct_world(
-        WORLD, setup=WorldSetup.from_dict(setup or _SETUP),
-        world_config=StoredWorldConfig(_WORLD_CONFIG), trace_dir=trace_dir, steps=steps)
+        WORLD, setup=setup, world_config=StoredWorldConfig(_WORLD_CONFIG), trace_dir=trace_dir,
+        members_by_step={step: tuple(definitions) for step in steps}, definitions=definitions,
+    )
 
 
 async def _container() -> SimpleNamespace:
     snapshot = InMemorySnapshotProvider()
+    agents = {
+        record["agent_id"]: {"created_step": 0}
+        for record in _SETUP["characters"]
+    }
     await snapshot.save(WORLD, 0, WorldSnapshot(
-        world_id=WORLD, step=0, timestamp=datetime(2026, 7, 1), setup=_SETUP))
+        world_id=WORLD, step=0, timestamp=datetime(2026, 7, 1), setup=_SETUP, state=WorldState(agents=agents)))
+    await snapshot.save(WORLD, 1, WorldSnapshot(
+        world_id=WORLD, step=1, timestamp=datetime(2026, 7, 1), state=WorldState(agents=agents)))
     await snapshot.save_world_config(WORLD, _WORLD_CONFIG)
     return SimpleNamespace(snapshot=snapshot)
 
@@ -260,8 +269,9 @@ def test_init_reads_each_label_as_who_the_other_party_is(trace_dir: str) -> None
 
 
 def test_reconstruct_steps_filter(trace_dir: str) -> None:
-    view = _view(trace_dir, steps=[99])
-    assert view.per_agent == {}
+    view = _view(trace_dir, steps=(99,))
+    assert set(view.per_step) == {99}
+    assert all(not trajectory.steps for trajectory in view.per_agent.values())
     assert view.init["world_name"] == "测试世界"
 
 
@@ -1202,8 +1212,7 @@ def test_feedback_goals_resolve_text_from_extra() -> None:
 
 def test_a_step_cell_is_resolved_in_one_place() -> None:
     """Who is present and which view their cell is: step-based scopes always ask ``cells_at``. Names
-    come from the trajectory (keying on display names would silently collide characters with the
-    same name), and people with no cell this step don't appear."""
+    identify people by agent ID, and people with no evidence this step don't contribute a cell."""
     from tuning.audit_reconstruct import AgentStepView, AgentTrajectory, WorldAuditView
 
     here = [AgentStepView(step=1, world_time="t")]
@@ -1403,6 +1412,62 @@ async def test_run_audit_writes_five_scopes(trace_dir: str) -> None:
     assert calls["single_agent_single_step"]["agent-x#1"]["prompt"][0]["role"] == "system"
     assert calls["single_agent_single_step"]["agent-x#1"]["response"]
     assert calls["initialization"]["_"]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_audit_only_judges_evidence_from_committed_members(trace_dir: str) -> None:
+    from tuning.audit import run_audit
+
+    joined = {
+        "agent_id": "agent-joined", "tier": "background", "initial_location": "north_camp",
+        "soul_data": {"name": "甲", "role": "记事官", "age": 42, "gender": "女", "background": "曾整理旧档"},
+    }
+    silent = {
+        "agent_id": "agent-silent", "tier": "background", "initial_location": "north_camp",
+        "soul_data": {"name": "丁", "role": "守仓人"},
+    }
+    container = await _container()
+    opening = await container.snapshot.load(WORLD, 0)
+    assert opening is not None
+    await container.snapshot.save_runtime_agent_definitions(WORLD, {"characters": [joined, silent]})
+    for step in (2, 3):
+        await container.snapshot.save(WORLD, step, WorldSnapshot(
+            world_id=WORLD, step=step, timestamp=datetime(2026, 7, 1),
+            state=WorldState(agents={
+                **opening.state.agents, "agent-joined": {"created_step": 2}, "agent-silent": {"created_step": 2},
+            }),
+        ))
+
+    trace_root = Path(trace_dir)
+    _write(trace_root, "late_calls.jsonl", [
+        _rec(stage="decision", scene="agent_decision_main", agent_id="agent-joined", step=1,
+             response_content=json.dumps({"action_description": "未登场时的行动"}, ensure_ascii=False)),
+        _rec(stage="decision", scene="agent_decision_main", agent_id="agent-joined", step=2,
+             response_content=json.dumps({"action_description": "登记手中的文书"}, ensure_ascii=False)),
+        _rec(stage="decision", scene="agent_decision_main", agent_id="agent-x", step=4,
+             response_content=json.dumps({"action_description": "未提交的行动"}, ensure_ascii=False)),
+    ])
+
+    await run_audit(container, SimpleNamespace(engine=SimpleNamespace(max_concurrent_llm=4)), WORLD,
+                    judge_provider=_SchemaMock(), trace_dir=trace_dir)
+    out = trace_root / WORLD / "audit"
+    calls = json.loads((out / "audit_calls.json").read_text(encoding="utf-8"))
+    assert set(calls["single_agent_single_step"]) == {"agent-x#1", "agent-y#1", "agent-joined#2"}
+    assert set(calls["single_agent_multi_step"]) == {"agent-x", "agent-y", "agent-joined"}
+    assert set(calls["multi_agent_single_step"]) == {"1", "2"}
+
+    def prompt(scope: str, key: str) -> str:
+        return "\n".join(message["content"] for message in calls[scope][key]["prompt"])
+
+    joined_story = prompt("single_agent_multi_step", "agent-joined")
+    assert "甲（配角）" in joined_story and "记事官" in joined_story and "42岁" in joined_story
+    assert "登记手中的文书" in joined_story
+    assert "记事官" not in prompt("single_agent_multi_step", "agent-x")
+    assert "记事官" not in prompt("initialization", "_")
+    assert "世界角色：甲、乙" in prompt("multi_agent_single_step", "1")
+    assert "世界角色：甲、乙、甲、丁" in prompt("multi_agent_single_step", "2")
+    world_story = prompt("multi_agent_multi_step", "_")
+    assert "未登场时的行动" not in world_story and "未提交的行动" not in world_story
 
 
 @pytest.mark.asyncio
@@ -1969,20 +2034,22 @@ def test_a_multiline_signal_stays_one_bullet() -> None:
     assert all(ln.startswith("      ") for ln in out.splitlines() if ln not in tops)
 
 
-def test_trajectory_header_gives_the_world_span_not_just_his_own_steps() -> None:
-    """Someone idle most of the time appears in only a few steps (say 8 steps with calls in a
-    20-step world). If the header reports only the latter, the judge assumes an 8-step window and
-    misjudges arc / pacing / repetition. Both numbers are needed."""
+def test_trajectory_header_reports_world_membership_and_evidence() -> None:
+    """The judge needs to distinguish steps before entry from steps without recorded cognition."""
     from tuning.audit_reconstruct import AgentStepView, AgentTrajectory, WorldAuditView
     from tuning.judge_audit import agent_trajectory_block
 
-    steps = [AgentStepView(step=n, world_time="t") for n in (1, 7, 20)]
+    steps = [AgentStepView(step=n, world_time="t") for n in (7, 12, 20)]
     view = WorldAuditView(
         world_id="w", init={"key_figures": [], "personas": []},
         per_agent={"a1": AgentTrajectory(agent_id="a1", name="甲", steps=steps)},
-        per_step={}, world_sequence=[{"step": n} for n in range(1, 21)], agent_names={"a1": "甲"})
+        per_step={n: {"a1": []} if n >= 7 else {} for n in range(1, 21)},
+        world_sequence=[{"step": n} for n in range(1, 21)], agent_names={"a1": "甲"},
+    )
     head = agent_trajectory_block(view, "a1").splitlines()[0]
-    assert "世界共 20 步" in head and "下列 3 步" in head
+    assert re.search(r"\b20\s*步", head)
+    assert re.search(r"\b14\s*步", head)
+    assert re.search(r"\b3\s*步", head)
 
 
 def test_maintenance_products_render_readably_without_bare_indices() -> None:
@@ -2018,7 +2085,7 @@ def test_persona_baseline_keeps_life_goal_separate_from_long_term_goals(goals: l
     persona: dict[str, str | list[str]] = {"life_goal": "理解世界"}
     if goals is not None:
         persona["long_term_goals"] = goals
-    block = "\n".join(_persona_baseline_lines("甲", {}, persona))
+    block = "\n".join(_persona_baseline_lines("甲", persona))
     assert "人生目标：理解世界" in block
     long_term = block.split("长期目标：", 1)[1]
     assert "理解世界" not in long_term
@@ -2039,7 +2106,7 @@ def test_init_shows_the_tier() -> None:
               "initial_relations": [], "historical_events": []})
     block = init_block(view)
     assert "【甲】（主角）" in block
-    assert "【乙】（背景角色）" in block
+    assert "【乙】（配角）" in block
 
 
 
@@ -2077,7 +2144,7 @@ def _beat_world(tmp_path: Path) -> str:
 def test_a_step_settled_without_a_decision_call_reads_its_decision_from_the_beat(tmp_path: Path) -> None:
     from tuning.judge_audit import _step_lines, sass_units
 
-    view = _view(_beat_world(tmp_path))
+    view = _view(_beat_world(tmp_path), steps=(2,))
 
     [sv] = view.per_agent["agent-x"].steps
     s = sv.summary
@@ -2105,7 +2172,7 @@ def test_a_break_off_he_chose_reads_as_his_own_stop_not_an_unprompted_one(tmp_pa
              extra={"settles_prior_action": True},
              response_content=json.dumps({"fact": "我清点到一半便停了手"}, ensure_ascii=False)),
     ])
-    view = _view(str(tmp_path))
+    view = _view(str(tmp_path), steps=(3,))
 
     [sv] = view.per_agent["agent-x"].steps
     block = "\n".join(_step_lines(sv, name="甲", sps=3600))
@@ -2118,7 +2185,7 @@ def test_a_break_off_he_chose_reads_as_his_own_stop_not_an_unprompted_one(tmp_pa
 def test_an_injection_lands_in_the_world_sequence_whoever_wrote_it(tmp_path: Path) -> None:
     from tuning.judge_audit import world_block
 
-    view = _view(_beat_world(tmp_path))
+    view = _view(_beat_world(tmp_path), steps=(2,))
 
     assert view.world_sequence[0]["injections"] == [{"narrative_desc": "北营火起"}]
     block = world_block(view)

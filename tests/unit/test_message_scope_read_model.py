@@ -99,11 +99,13 @@ async def test_a_broadcast_is_routed_by_place_id_and_leaks_no_enum(container) ->
     """
     published = tap(container.event_bus)
     world_id = "world-broadcast-place"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
-    environment.space.register_place(Place(place_id="palace", name="太极宫"))
-    environment.place_agent(agent_id="agent-1", location_id="palace")
     agents = [_build_agent(container, world_id=world_id, agent_id="agent-1", name="Li Shimin",
                            is_main_character=True)]
+    runtime, environment, _ = _build_runtime(
+        container, world_id=world_id, agents={agent.agent_id: agent for agent in agents},
+    )
+    environment.space.register_place(Place(place_id="palace", name="太极宫"))
+    environment.place_agent(agent_id="agent-1", location_id="palace")
     _set_work_decision(agents[0])
     runtime._broadcast_channel.publish(
         Broadcast(
@@ -116,7 +118,7 @@ async def test_a_broadcast_is_routed_by_place_id_and_leaks_no_enum(container) ->
         )
     )
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
     snapshot = published()[0]["snapshot"]
     (record,) = snapshot.events_of("broadcast")
 

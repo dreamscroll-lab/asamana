@@ -57,7 +57,7 @@ def _phase_block(inputs: dict[str, Any], outputs: dict[str, Any]) -> str:
         return "\n".join(lines)
 
     # lifecycle
-    tier = "主角" if inputs.get("is_main_character") else "背景角色"
+    tier = "主角" if inputs.get("is_main_character") else "配角"
     traits = "、".join(inputs.get("core_traits") or []) or "—"
     lines.append(f"### 行动者:{inputs.get('doer_name')}（{tier}，位于 {inputs.get('location')}；性格特点：{traits}）")
     if inputs.get("core_values"):

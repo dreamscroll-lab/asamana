@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { api } from "../api/client";
-import { loadCast } from "./cast";
+import { ensureCast, loadCast } from "./cast";
+import { identityOf } from "./worldTable";
 import type { CharacterIdentity } from "../types";
 
 vi.mock("../api/client", () => ({ api: { agents: vi.fn() } }));
@@ -23,6 +24,31 @@ describe("world cast", () => {
     expect(api.agents).toHaveBeenCalledTimes(1);
     expect(cast["same-id"]).toEqual(candidate("甲"));
     expect(Object.isFrozen(cast)).toBe(true);
+  });
+
+  it("learns a new character once and drops it on a new world epoch", async () => {
+    const opening = candidate("甲");
+    const introduced = { ...candidate("乙"), agent_id: "new" };
+    vi.mocked(api.agents).mockResolvedValueOnce([opening]).mockResolvedValueOnce([opening, introduced]);
+    const cast = await loadCast("timeline", "first");
+    expect(identityOf("new", cast)).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect((await loadCast("timeline", "first")).new).toEqual(introduced);
+    vi.mocked(api.agents).mockResolvedValueOnce([opening]);
+    const reset = await loadCast("timeline", "second");
+    expect(reset).toEqual({ [opening.agent_id]: opening });
+  });
+
+  it("rechecks an early identity miss when a committed step includes that character", async () => {
+    const opening = candidate("甲");
+    const introduced = { ...candidate("乙"), agent_id: "new" };
+    vi.mocked(api.agents).mockResolvedValueOnce([opening]).mockResolvedValueOnce([opening]);
+    const before = await loadCast("early");
+    identityOf("new", before);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    vi.mocked(api.agents).mockResolvedValueOnce([opening, introduced]);
+    await ensureCast("early", [opening.agent_id, introduced.agent_id]);
+    expect((await loadCast("early")).new).toEqual(introduced);
   });
 
   it("isolates the same character id in different worlds", async () => {

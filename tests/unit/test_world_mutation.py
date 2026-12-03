@@ -36,6 +36,7 @@ from agent.personality import (
 from agent.relation import RelationSystem
 from core.interfaces.action import ActionTarget, ActionType, EntityStateChange, ErrandOrder
 from core.interfaces.llm import IndexedRef, LLMRouter, LLMScene
+from engine.clock import WorldTime, WorldTimeConfig
 from engine.directory import LiveWorldDirectory
 from engine.environment import EnvironmentSystem
 from engine.execution_processor import ExecutionProcessor
@@ -44,8 +45,10 @@ from engine.executors.registry import ActionExecutorRegistry
 from engine.injection import Author
 from engine.message_system import MessageSystem
 from engine.world_mutation import (
+    AddAgent,
     ConditionMutation,
     EntityMutation,
+    AddAgentMutation,
     Mutation,
     SpawnMutation,
     VitalityEffect,
@@ -57,7 +60,8 @@ from engine.world_mutation import (
 from providers.llm.mock import MockLLMProvider
 from core.interfaces.entity import EntityPresence, WorldEntity, WorldEntityType
 from core.interfaces.place import Place
-from tests.unit.world_setups import make_npc
+from agent.definition import AgentDefinition
+from tests.unit.world_setups import make_npc, setup_of
 
 WORLD_ID = "world-1"
 
@@ -92,7 +96,9 @@ def _location(entity_id: str, name: str) -> Place:
         place_id=entity_id, name=name, )
 
 
-def _channel(environment: EnvironmentSystem, container, *, registry=None):
+def _channel(
+    environment: EnvironmentSystem, container, *, registry=None, add_agent: AddAgent | None = None,
+):
     registry = registry or ActionExecutorRegistry()
     message_system = MessageSystem(container.message_provider, world_id=WORLD_ID)
     directory = LiveWorldDirectory.from_agents({}, environment)
@@ -103,6 +109,7 @@ def _channel(environment: EnvironmentSystem, container, *, registry=None):
         directory=directory,
     )
     return WorldMutationChannel(
+        add_agent=add_agent,
         environment=environment,
         seconds_per_step=3600,
         processor=processor,
@@ -188,9 +195,8 @@ async def test_no_mutation_kind_can_change_the_world_unnoticed(container, kind) 
     """After every mutation kind lands, someone must know it happened: a per-kind exhaustive tripwire.
 
     `observation` is required on the author side, but delivery is hand-written per kind, so a kind
-    can change the world without reaching anyone. A new mutation kind must provide a sample in the
-    table below (otherwise parametrizing over ``typing.get_args(Mutation)`` raises KeyError), and
-    the sample must actually be perceived or remembered by someone.
+    can change the world without reaching anyone. Each sample must be perceived or remembered
+    by someone.
 
     ``VitalityMutation`` uses WOUND, not KILL: a kill is the one explicit silence (left to death
     handling's world-wide notice) and has its own test.
@@ -202,8 +208,45 @@ async def test_no_mutation_kind_can_change_the_world_unnoticed(container, kind) 
     ))
     agent = _make_agent(container, agent_id="a1", name="李世民", location="palace")
     environment.place_agent(agent_id="a1", location_id="palace")
-    channel, _ = _channel(environment, container)
+    agents = {"a1": agent}
+    if kind is AddAgentMutation:
+        newcomer = _make_agent(container, agent_id="newcomer", name="沈砚", location="palace")
+        distant = _make_agent(container, agent_id="distant", name="魏征", location="market")
+        environment.place_agent(agent_id=distant.agent_id, location_id="market")
+        agents[distant.agent_id] = distant
 
+        [definition] = setup_of({newcomer.agent_id: {"name": "沈砚"}}).characters
+
+        async def add_agent(definition: AgentDefinition, step: int) -> str:
+            environment.place_agent(agent_id=newcomer.agent_id, location_id="palace")
+            agents[newcomer.agent_id] = newcomer
+            return newcomer.agent_id
+
+        channel, _ = _channel(environment, container, add_agent=add_agent)
+        observation = "沈砚出现了。"
+        clock = WorldTimeConfig()
+        environment.begin_step(step=4, world_time=WorldTime.from_step(4, clock))
+        result = await channel.apply(
+            AddAgentMutation(observation=observation, definition=definition),
+            step=4, agents=agents, author=Author.SYSTEM,
+        )
+        assert result is not None and result.added_agent_id == newcomer.agent_id
+        assert set(result.reached) == {agent.agent_id, newcomer.agent_id}
+        assert newcomer.agent_id in environment.spatial_for(agent_id=agent.agent_id).visible_agent_ids
+        assert not environment.spatial_for(agent_id=agent.agent_id).ambient_events
+
+        environment.begin_step(step=5, world_time=WorldTime.from_step(5, clock))
+        assert [
+            ev.content for ev in environment.spatial_for(agent_id=agent.agent_id).ambient_events
+        ] == [observation]
+        assert not environment.spatial_for(agent_id=newcomer.agent_id).ambient_events
+        assert not environment.spatial_for(agent_id=distant.agent_id).ambient_events
+
+        environment.begin_step(step=6, world_time=WorldTime.from_step(6, clock))
+        assert not environment.spatial_for(agent_id=agent.agent_id).ambient_events
+        return
+
+    channel, _ = _channel(environment, container)
     samples: dict[type, Mutation] = {
         EntityMutation: EntityMutation(observation="兵符裂作两半。", entity_id="seal", new_state="broken"),
         SpawnMutation: SpawnMutation(
@@ -226,10 +269,8 @@ async def test_no_mutation_kind_can_change_the_world_unnoticed(container, kind) 
     )
 
 
-def test_observation_is_a_required_field_on_every_mutation() -> None:
-    """A mutation without an observable description can't be constructed at the type level. This
-    is the only constraint in the module enforced by types rather than discipline. If the world
-    changes and nobody knows, beliefs come unmoored from the world."""
+def test_observation_is_required_for_mutations_that_deliver_prose() -> None:
+    """Changes delivered as prose must define an observable description."""
     for kind, kwargs in (
         (EntityMutation, {"entity_id": "e"}),
         (SpawnMutation, {"location_id": "palace", "name": "信", "entity_type": "item"}),

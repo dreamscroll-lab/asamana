@@ -22,10 +22,11 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Set
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, TypeVar
+from weakref import WeakValueDictionary
 
 from core.factory import ComponentKind, ProviderFactory
 from core.interfaces.vector_store import SearchResult, VectorStoreProvider
@@ -49,7 +50,7 @@ class FileVectorStore(VectorStoreProvider):
         self._dimensions: dict[str, int | None] = {}
         self._files: dict[str, Path] = {}
         self._compacted: set[str] = set()  # collections this process has compacted (it is their writer)
-        self._write_locks: dict[str, asyncio.Lock] = {}
+        self._write_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._dir = Path(path)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._load_all()
@@ -202,17 +203,6 @@ class FileVectorStore(VectorStoreProvider):
             logger.error("vector_store_append_failed", extra={"collection": collection, "error": str(exc)})
             raise
 
-    @staticmethod
-    def _unlink_collections(paths: list[Path]) -> None:
-        for path in paths:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as exc:
-                logger.warning(
-                    "vector_store_delete_unlink_failed",
-                    extra={"path": str(path), "error": str(exc)},
-                )
-
     def _append_with_meta(self, collection: str, obj: dict[str, Any]) -> None:
         """Write the meta header and change while the caller holds the collection's write lock."""
         self._ensure_meta(collection)
@@ -277,31 +267,28 @@ class FileVectorStore(VectorStoreProvider):
             except Exception as exc:  # noqa: BLE001 — one corrupt file must not break the store
                 logger.warning("vector_store_load_failed", extra={"file": str(fp), "error": str(exc)})
 
-    async def delete_world(self, world_id: str) -> None:
-        # Drop every collection named f"{world_id}:…" (each per-agent stream of this world).
-        # Unlink is best-effort: a missing file must not stall the in-memory purge.
+    async def prune_world_collections(self, world_id: str, *, keep: Set[str]) -> None:
         prefix = f"{world_id}:"
-        seen: set[str] = set()
-        for source in (self._records, self._files, self._write_locks):
-            for collection in list(source):
-                if collection.startswith(prefix):
-                    seen.add(collection)
-        for collection in seen:
+        # A first write can own a lock before its collection has a file or index entry.
+        candidates = {*self._records, *self._files, *self._write_locks}
+        removed = {name for name in candidates if name.startswith(prefix) and name not in keep}
+        for collection in removed:
             async def delete(collection: str = collection) -> None:
                 path = self._files.get(collection)
                 if path is not None:
-                    await asyncio.to_thread(self._unlink_collections, [path])
+                    try:
+                        await asyncio.to_thread(path.unlink, missing_ok=True)
+                    except OSError as exc:
+                        logger.error("vector_store_delete_unlink_failed", extra={"path": str(path), "error": str(exc)})
+                        raise
                 self._records.pop(collection, None)
                 self._dimensions.pop(collection, None)
                 self._files.pop(collection, None)
                 self._compacted.discard(collection)
 
             await self._write_ordered(collection, delete)
-            self._write_locks.pop(collection, None)
-        logger.info(
-            "world_vectors_deleted",
-            extra={"world_id": world_id, "collections": len(seen)},
-        )
+        if removed:
+            logger.info("world_vectors_deleted", extra={"world_id": world_id, "collections": len(removed)})
 
     def _rewrite(self, collection: str, records: dict[str, dict[str, Any]]) -> bool:
         """Atomically rewrite the .jsonl as meta + ``records``. True on success."""

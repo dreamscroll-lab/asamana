@@ -429,10 +429,10 @@ async def test_pressure_is_rewritten_every_step_and_never_goes_stale(container) 
 
     rt._pressure_evaluator = _Pressure()  # noqa: SLF001
 
-    await rt.run_step([a])
+    await rt.run_step()
     assert a.pending_external_goals, "step 1: the evaluator spoke, the goals must land"
 
-    await rt.run_step([a])
+    await rt.run_step()
     assert a.pending_external_goals == [], "step 2: it fell silent → the field must be empty, not stale"
 
 

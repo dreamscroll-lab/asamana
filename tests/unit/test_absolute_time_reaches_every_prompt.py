@@ -556,14 +556,15 @@ def test_world_building_stays_out_of_scope() -> None:
     import inspect
 
     import world.builder
+    import world.persona
     import world.builders.agent_generator
     import world.builders.cast_designer
     import world.builders.template_selector
     import world.builders.theme_analyzer
 
     build_src = "".join(inspect.getsource(m) for m in (
-        world.builder, world.builders.agent_generator, world.builders.cast_designer,
+        world.builder, world.persona, world.builders.agent_generator, world.builders.cast_designer,
         world.builders.template_selector, world.builders.theme_analyzer,
     ))
     assert "ABSOLUTE_TIME_RULE" not in build_src
-    assert "不得把尚未发生的事件当作已确定的未来" in inspect.getsource(world.builders.agent_generator)  # that existing guard is still in place
+    assert "不得把尚未发生的事件当作已确定的未来" in build_src

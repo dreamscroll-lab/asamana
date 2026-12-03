@@ -17,6 +17,7 @@ class InMemorySnapshotProvider(SnapshotProvider):
         self._snapshots: Dict[Tuple[str, int], WorldSnapshot] = {}
         self._world_configs: Dict[str, dict[str, Any]] = {}
         self._world_setups: Dict[str, dict[str, Any]] = {}
+        self._runtime_agent_definitions: dict[str, dict[str, Any]] = {}
         self._world_maps: Dict[str, dict[str, Any]] = {}
         self._world_assets: Dict[Tuple[str, str], bytes] = {}
 
@@ -50,6 +51,7 @@ class InMemorySnapshotProvider(SnapshotProvider):
             del self._snapshots[k]
         self._world_configs.pop(world_id, None)
         self._world_setups.pop(world_id, None)
+        self._runtime_agent_definitions.pop(world_id, None)
         self._world_maps.pop(world_id, None)
         for key in [k for k in self._world_assets if k[0] == world_id]:
             del self._world_assets[key]
@@ -68,6 +70,12 @@ class InMemorySnapshotProvider(SnapshotProvider):
 
     async def delete_world_setup(self, world_id: str) -> None:
         self._world_setups.pop(world_id, None)
+
+    async def save_runtime_agent_definitions(self, world_id: str, data: dict[str, Any]) -> None:
+        self._runtime_agent_definitions[world_id] = deepcopy(data)
+
+    async def load_runtime_agent_definitions(self, world_id: str) -> dict[str, Any] | None:
+        return deepcopy(self._runtime_agent_definitions.get(world_id))
 
     async def save_world_map(self, world_id: str, data: dict[str, Any]) -> None:
         self._world_maps[world_id] = deepcopy(data)

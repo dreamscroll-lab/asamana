@@ -218,10 +218,10 @@ class InnateNeedView:
 
 @dataclass(frozen=True)
 class AgentProfile:
-    """Static agent identity from the world's setup (GET …/agents/{id}/profile).
+    """Static agent identity from its definition (GET …/agents/{id}/profile).
 
     Distinct from ``AgentView`` (the mutable per-step state) — this is the
-    identity and inner life, revisable until confirmation and fixed afterward.
+    identity and inner life, fixed once the character enters the world.
     """
 
     agent_id: str

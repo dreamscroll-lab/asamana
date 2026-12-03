@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Set
 from copy import deepcopy
 from typing import Any, Dict
 
@@ -75,9 +76,9 @@ class InMemoryVectorStore(VectorStoreProvider):
         self._records.setdefault(collection, {})
         self._dimensions[collection] = dimension
 
-    async def delete_world(self, world_id: str) -> None:
+    async def prune_world_collections(self, world_id: str, *, keep: Set[str]) -> None:
         prefix = f"{world_id}:"
-        for collection in [c for c in self._records if c.startswith(prefix)]:
-            del self._records[collection]
-        for collection in [c for c in self._dimensions if c.startswith(prefix)]:
-            del self._dimensions[collection]
+        for collection in self._records.keys() - keep:
+            if collection.startswith(prefix):
+                del self._records[collection]
+                self._dimensions.pop(collection, None)

@@ -114,7 +114,7 @@ async def test_description_only_errand_reaches_confirmation_after_full_binding(c
         environment.place_agent(agent_id=agent.agent_id, location_id=location_id)
     assert environment.spawn_npc(make_npc("Runner", gender="male", age=30, description="Runs errands"), location_id=location_id)
     npc_id = environment.all_npcs()[0].npc_id
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     assert turn.briefing.places
     provider = container.llm_router.get(LLMScene.ACTOR_INTENT)
@@ -168,7 +168,7 @@ def test_move_summary_duration_uses_scheduled_travel_time(travel_seconds: int, e
 async def test_self_operations_reject_missing_description_without_parsing(container, operation: str, description: str) -> None:
     runtime, _messages, agents = _setup(container, "operations-description-required")
     agents[0].interpret_actor_decision = AsyncMock(side_effect=AssertionError("An incomplete action must not parse"))
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     result = await runtime.actor_intent(ActorIntent(
         turn.turn_id, operation=ActorOperation(operation), target=Ref.agent(agents[0].agent_id), description=description,
@@ -593,7 +593,7 @@ async def test_selected_physical_operation_rejects_rewritten_targets(container, 
 async def test_helping_a_person_with_redundant_person_indices_reaches_confirmation(container) -> None:
     world_id = "operations-help-person"
     runtime, _messages, agents = _setup(container, world_id, other_at="palace")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
         "decision": "act",
@@ -641,7 +641,7 @@ async def test_an_intent_that_conflicts_with_the_fixed_operation_reads_as_nothin
 @pytest.mark.asyncio
 async def test_constrained_interpretation_preserves_parameters_and_requires_confirmation(container) -> None:
     runtime, _messages, agents = _setup(container, "operations-constraint")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     provider = container.llm_router.get(LLMScene.ACTOR_INTENT)
     provider.fixed_response = json.dumps({
@@ -664,7 +664,7 @@ async def test_direct_submission_bypasses_parser_and_records_only_public_data(co
     world_id = "operations-direct"
     runtime, _messages, agents = _setup(container, world_id)
     agents[0].interpret_actor_decision = AsyncMock(side_effect=AssertionError("must not parse"))
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     result = await runtime.actor_intent(ActorIntent(turn.turn_id, operation=ActorOperation.BROADCAST,
         target=Ref.place("palace"), parameters=ActorOperationParameters(message="请来这里"), description=description))
@@ -686,7 +686,7 @@ async def test_direct_submission_bypasses_parser_and_records_only_public_data(co
 async def test_unclear_words_keep_where_the_reading_got_stuck(container) -> None:
     world_id = "operations-unclear-reading"
     runtime, _messages, agents = _setup(container, world_id)
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     agents[0].interpret_actor_decision = AsyncMock(return_value=(None, "只是一声叹息，没说要做什么"))
     assert (await runtime.actor_intent(ActorIntent(turn.turn_id, text="唉"))).status == "rejected"
@@ -702,7 +702,7 @@ async def test_unclear_words_keep_where_the_reading_got_stuck(container) -> None
 @pytest.mark.asyncio
 async def test_new_failed_intent_invalidates_old_confirmation(container) -> None:
     runtime, _messages, agents = _setup(container, "operations-invalidation")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     agents[0].interpret_actor_decision = AsyncMock(return_value=(ActorDecision(action=_work()), ""))
     first = await runtime.actor_intent(ActorIntent(turn.turn_id, text="工作"))
@@ -719,7 +719,7 @@ async def test_words_read_as_idling_are_confirmed_like_any_reading(container) ->
     from core.interfaces.actor import IDLE_OPERATION
 
     runtime, _messages, agents = _setup(container, "operations-idle-reading")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     agents[0].interpret_actor_decision = AsyncMock(return_value=(ActorDecision(idle=True), "说的是先等等"))
 
@@ -737,7 +737,7 @@ async def test_words_read_as_idling_are_confirmed_like_any_reading(container) ->
 @pytest.mark.parametrize("newer", ["failure", "direct", "withdraw"])
 async def test_inflight_old_intent_cannot_publish_after_newer_request_or_closed_turn(container, newer: str) -> None:
     runtime, _messages, agents = _setup(container, f"operations-stale-{newer}")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -837,7 +837,7 @@ async def test_constrained_details_can_fill_unspecified_business_parameters(cont
 async def test_invalid_explicit_operation_is_rejected_without_parsing_and_keeps_turn(container, intent_factory, reason) -> None:
     runtime, _messages, agents = _setup(container, f"operations-reject-{reason}")
     agents[0].interpret_actor_decision = AsyncMock(side_effect=AssertionError("must not parse"))
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     result = await runtime.actor_intent(intent_factory(turn.turn_id))
     assert result.status == "rejected" and result.reason == reason
@@ -853,7 +853,7 @@ async def test_shortcut_broadcast_records_the_spoken_message_in_sender_feedback(
 
     world_id = "operations-broadcast-feedback"
     runtime, _messages, agents = _setup(container, world_id, other_at="palace")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     message = "大家准备好了吗？请留在这里！"
     result = await runtime.actor_intent(ActorIntent(
@@ -910,7 +910,7 @@ async def test_direct_self_operations_bypass_parser_and_persist_request(containe
     world_id = f"operations-self-{operation}"
     runtime, _messages, agents = _setup(container, world_id)
     agents[0].interpret_actor_decision = AsyncMock(side_effect=AssertionError("must not parse"))
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     assert turn.agent_id == agents[0].agent_id
     assert "character" not in vars(turn.briefing)
@@ -934,7 +934,7 @@ async def test_direct_self_operations_bypass_parser_and_persist_request(containe
 async def test_rejected_explicit_intent_persists_action_target_parameters_and_description(container) -> None:
     world_id = "operations-rejected-record"
     runtime, _messages, agents = _setup(container, world_id)
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     result = await runtime.actor_intent(ActorIntent(
         turn.turn_id, operation=ActorOperation.ERRAND, target=Ref.npc("unseen"),
@@ -1013,7 +1013,7 @@ async def test_self_send_message_keeps_a_set_signature(container, anonymous: boo
 async def test_parsed_self_operation_records_selected_operation_and_description(container, operation: str) -> None:
     world_id = "operations-self-decision_summary-record"
     runtime, _messages, agents = _setup(container, world_id)
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
         "decision": "act", "action_description": "我整理手头的账册",

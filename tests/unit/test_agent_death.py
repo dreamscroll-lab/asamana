@@ -38,6 +38,7 @@ from engine.directory import LiveWorldDirectory
 from engine.environment import IN_TRANSIT, EnvironmentSystem
 from engine.narrative_editor import NarrativeEditorSettings
 from engine.message_system import MessageSystem
+from engine.assembly import build_runtime
 from engine.runtime import NarrativeRuntime
 from engine.scheduler import AgentScheduler
 from providers.llm.mock import MockLLMProvider
@@ -74,6 +75,7 @@ def _make_agent(container, *, agent_id: str = "agent-target", name: str = "李�
 
 def _build_runtime(
     container, environment: EnvironmentSystem, *, registry: ActionExecutorRegistry | None = None,
+    agents: dict[str, Agent] | None = None,
 ) -> NarrativeRuntime:
     message_system = MessageSystem(container.message_provider, world_id=WORLD_ID)
     broadcast_channel = BroadcastChannel()
@@ -82,7 +84,7 @@ def _build_runtime(
     # executor_registry must be passed at construction — the runtime's subsystems
     # (DeathHandler / ExecutionProcessor / …) capture it there. Swapping
     # runtime._executor_registry post-hoc would leave them pointing at the old one.
-    return NarrativeRuntime(
+    return build_runtime(
         world_id=WORLD_ID,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=60)),
         scheduler=AgentScheduler(),
@@ -93,6 +95,7 @@ def _build_runtime(
         event_bus=container.event_bus,
         broadcast_channel=broadcast_channel,
         directory=directory,
+        agents=agents if agents is not None else {},
         executor_registry=registry,
         llm_router=container.llm_router,
     )
@@ -286,9 +289,9 @@ async def test_death_broadcast_survives_into_next_step_perception(container) -> 
     from core.interfaces.severity import Severity
 
     environment = EnvironmentSystem(TiledWorldConfig(template="changan_iso"))
-    runtime = _build_runtime(container, environment)  # clock starts at 0; the first run_step runs step 1
-
     survivor = _make_agent(container, agent_id="survivor", name="魏徵", vitality=1.0)
+    runtime = _build_runtime(container, environment, agents={survivor.agent_id: survivor})  # clock starts at 0; the first run_step runs step 1
+
     environment.place_agent(agent_id="survivor", location_id="palace")
 
     # Simulate a global death notice "published during the previous step's (step 0) execution":
@@ -312,7 +315,7 @@ async def test_death_broadcast_survives_into_next_step_perception(container) -> 
 
     survivor.perceive_step = _spy_perceive  # type: ignore[method-assign]
 
-    await runtime.run_step([survivor])
+    await runtime.run_step()
 
     # Cross-step delivery: survivors really read it in step 1's perception, and it's dequeued
     # (consumed means removed).
@@ -571,13 +574,13 @@ async def test_a_corpse_stays_where_he_fell_in_the_step_record(container) -> Non
     from tests.unit.step_view import agents
 
     environment = EnvironmentSystem(TiledWorldConfig(template="changan_iso"))
-    runtime = _build_runtime(container, environment)
     survivor = _make_agent(container, agent_id="survivor", name="魏徵")
     corpse = _make_agent(container, agent_id="corpse", name="李建成", vitality=0.0)
+    runtime = _build_runtime(container, environment, agents={survivor.agent_id: survivor, corpse.agent_id: corpse})
     corpse.is_active = False
     environment.place_agent(agent_id="survivor", location_id="palace")
 
-    await runtime.run_step([survivor, corpse])
+    await runtime.run_step()
     snapshot = await container.snapshot.load(WORLD_ID, 1)
 
     assert snapshot.state.agents["corpse"]["location_id"] == "palace"
@@ -594,14 +597,14 @@ async def test_the_step_record_says_which_step_a_body_died_in(container) -> None
     from tests.unit.step_view import agent
 
     environment = EnvironmentSystem(TiledWorldConfig(template="changan_iso"))
-    runtime = _build_runtime(container, environment)
     survivor = _make_agent(container, agent_id="survivor", name="魏徵")
     dying = _make_agent(container, agent_id="dying", vitality=0.0005)  # one step of decay kills
+    runtime = _build_runtime(container, environment, agents={survivor.agent_id: survivor, dying.agent_id: dying})
     environment.place_agent(agent_id="survivor", location_id="palace")
     environment.place_agent(agent_id="dying", location_id="palace")
 
-    await runtime.run_step([survivor, dying])
-    await runtime.run_step([survivor, dying])
+    await runtime.run_step()
+    await runtime.run_step()
     for step in (1, 2):
         view = StepView.from_snapshot(await container.snapshot.load(WORLD_ID, step))
         assert agent(view, "dying").death_step == 1

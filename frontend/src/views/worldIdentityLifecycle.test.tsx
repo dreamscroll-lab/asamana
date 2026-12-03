@@ -46,7 +46,7 @@ vi.mock("react-router-dom", () => ({
 vi.mock("../lib/deployment", async (original) => ({
   ...await original<typeof import("../lib/deployment")>(), useModelKeys: () => true,
 }));
-vi.mock("../lib/cast", () => ({ useCast: global.cast, loadCast: vi.fn(), reloadCast: global.reloadCast }));
+vi.mock("../lib/cast", () => ({ useCast: global.cast, loadCast: vi.fn().mockResolvedValue({}), ensureCast: vi.fn().mockResolvedValue(undefined), reloadCast: global.reloadCast }));
 vi.mock("../lib/places", async (original) => ({
   ...await original<typeof import("../lib/places")>(),
   usePlaces: global.places, loadPlaces: vi.fn(), reloadPlaces: global.reloadPlaces,

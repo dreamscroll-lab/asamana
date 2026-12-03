@@ -392,7 +392,7 @@ doer is judged by the LLM; there is no rule-based adjudication path (Design Prin
 - **Read failures** (`embedding.embed`, `vector_store.search`): return an empty result, log `warning`, simulation continues.
 - **Write failures** (`snapshot.save`): log `error`, do not swallow silently. A missed state write means data loss on the next restore; repeated write failures should surface to the runtime layer.
 - **A step commits in one write, its snapshot.** Mutable simulation state lives in memory and is persisted only in the snapshot; append-only histories (memories, traces) carry their step and are cut back to the commit point on restore. A snapshot that can't be built whole isn't written, and restore never combines state from different steps.
-- **A snapshot holds what restoring the scene needs.** The test is whether the snapshot alone brings back the scene as it was at the commit, nested state included (every part of an emotion, a goal's whole lifecycle). Don't be over-strict: state whose loss barely matters (edge logic, bookkeeping kept elsewhere or read only within its step, work still in flight) may stay out, as long as the code says why it is safe to drop.
+- **A snapshot holds what restoring the scene needs.** The test is whether the snapshot and the immutable agent definitions it references bring back the scene as it was at the commit, nested state included (every part of an emotion, a goal's whole lifecycle). Don't be over-strict: state whose loss barely matters (edge logic, bookkeeping kept elsewhere or read only within its step, work still in flight) may stay out, as long as the code says why it is safe to drop.
 
 ### Rule 7: No theme-specific logic in generic code paths
 
@@ -1015,15 +1015,15 @@ data added to suit one component.
 
 ## World identity tables
 
-A confirmed world serves its fixed public identities as tables keyed by id: characters
+A confirmed world serves its public identities as tables keyed by id: characters
 (`CharacterIdentity`, `GET /api/worlds/{id}/agents`), NPCs (`NpcIdentity`,
 `GET /api/worlds/{id}/npcs`) and places (`PlaceIdentity`, `GET /api/worlds/{id}/places`).
 The frontend shares them per world (`lib/cast`, `lib/npcs`, `lib/places`).
 
 - **Only after confirmation.** The global tables, and the backend's identity caches, are used only
-  once a world is confirmed; from then on they are final for the world's life. Before it, the
-  setup is still being revised: review works on page-local data read from the setup and the
-  identity endpoints, and never seeds a global table.
+  once a world is confirmed. A committed introduction extends the character table and its profiles.
+  Reset restores the opening cast. Before confirmation, review reads the editable setup and
+  identity endpoints into page-local data.
 - **One source.** Observation steps, graphs and other public payloads reference characters, NPCs
   and places by id; clients resolve identity fields from their tables. Runtime snapshots retain
   the data needed for restoration and are not a client identity source. A missing entry has one
@@ -1034,8 +1034,12 @@ The frontend shares them per world (`lib/cast`, `lib/npcs`, `lib/places`).
 - **Only fixed, public facts.** Mutable state (location, emotion, belongings) and
   viewpoint-filtered fields (private profile, narrative tier) stay out and come from their own
   contracts.
-- **Lookup is not visibility.** Filtered steps and graphs decide what a viewer sees; resolving an
-  id grants no visibility or actionability.
+- **Membership follows the selected snapshot.** Step zero holds the opening cast. Each later
+  snapshot contains every agent added by that step, including the dead. Each record carries its
+  first committed step (missing means zero). Opening definitions live in step zero's
+  `setup.characters`. Every agent added at runtime has its definition stored in the same
+  `characters` array format in `runtime_agent_definitions.json` before its first snapshot
+  commits. Filtered steps and graphs determine the roster and actions visible to each viewer.
 
 ## Frontend layout (`frontend/src`)
 

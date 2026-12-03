@@ -150,6 +150,8 @@ def test_the_runtime_clock_keeps_the_world_s_whole_clock_config(container, test_
     environment = EnvironmentSystem()
     world = SimpleNamespace(
         world_id="clock-fidelity",
+        agents={},
+        remaining_agent_slots=lambda limit: limit,
         clock_config=built,
         environment=environment,
         directory=LiveWorldDirectory.from_agents({}, environment),

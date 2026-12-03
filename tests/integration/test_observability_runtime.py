@@ -26,7 +26,7 @@ from engine.environment import EnvironmentSystem
 from engine.narrative_editor import NarrativeEditorSettings
 from engine.executors import build_default_registry
 from engine.message_system import MessageSystem
-from engine.runtime import NarrativeRuntime
+from engine.assembly import build_runtime
 from engine.scheduler import AgentScheduler
 from providers.trace import InMemoryTraceSink
 from worlds.tiled import TiledWorldConfig
@@ -69,7 +69,11 @@ async def test_run_step_records_stage_tagged_traces(container) -> None:
     message_system = MessageSystem(container.message_provider, world_id=world_id)
     broadcast_channel = BroadcastChannel()
     narrative_editor_settings = NarrativeEditorSettings(check_interval=2, max_injections_per_window=1)
-    runtime = NarrativeRuntime(
+    agents = [
+        _agent(container, router, world_id=world_id, agent_id="a1", name="Li", main=True),
+        _agent(container, router, world_id=world_id, agent_id="a2", name="Jc", main=False),
+    ]
+    runtime = build_runtime(
         world_id=world_id,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=60)),
         scheduler=AgentScheduler(),
@@ -80,6 +84,7 @@ async def test_run_step_records_stage_tagged_traces(container) -> None:
         event_bus=container.event_bus,
         broadcast_channel=broadcast_channel,
         directory=LiveWorldDirectory.from_agents({}, environment),
+        agents={agent.agent_id: agent for agent in agents},
         executor_registry=build_default_registry(
             router, LiveWorldDirectory.from_agents({}, environment), seconds_per_step=60,
         ),
@@ -88,12 +93,8 @@ async def test_run_step_records_stage_tagged_traces(container) -> None:
     )
     environment.place_agent(agent_id="a1", location_id="palace")
     environment.place_agent(agent_id="a2", location_id="palace")
-    agents = [
-        _agent(container, router, world_id=world_id, agent_id="a1", name="Li", main=True),
-        _agent(container, router, world_id=world_id, agent_id="a2", name="Jc", main=False),
-    ]
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     # The step funnelled at least one LLM call through the chokepoint.
     assert sink.llm_calls, "expected the run_step to record LLM calls"

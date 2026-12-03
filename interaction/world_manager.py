@@ -6,6 +6,8 @@ from typing import Awaitable, Callable, TypeVar
 
 from core.interfaces.snapshot import SnapshotProvider, WorldSnapshot
 from world import WorldCatalog
+from world.models import AgentDefinition
+from world.agent_definitions import snapshot_definitions
 from world.setup import WorldSetup
 from world.stored_config import StoredWorldConfig
 
@@ -33,9 +35,6 @@ class WorldManager:
         catalog: WorldCatalog | None = None,
     ) -> None:
         self._snapshot_provider = snapshot_provider
-        # Per-world tables kept by ``_confirmed_table``: only a confirmed world's are final.
-        self._profile_cache: dict[str, dict[str, AgentProfile]] = {}
-        self._character_identity_cache: dict[str, dict[str, CharacterIdentity]] = {}
         self._npc_identity_cache: dict[str, dict[str, NpcIdentity]] = {}
         self._place_identity_cache: dict[str, dict[str, PlaceIdentity]] = {}
         # Share the same WorldCatalog instance the build path writes to (so a world
@@ -117,39 +116,41 @@ class WorldManager:
             cache[world_id] = table
         return table
 
+    async def _character_definitions(self, world_id: str) -> dict[str, AgentDefinition]:
+        if not self._catalog.is_confirmed(world_id):
+            # Confirmation may have written step zero while the draft still accepts revisions.
+            draft = await self._snapshot_provider.load_world_setup(world_id)
+            if draft:
+                return {d.agent_id: d for d in WorldSetup.from_dict(draft).characters}
+
+        snapshot = await self.latest_snapshot(world_id)
+        if snapshot is None:
+            return {}
+        step_zero = snapshot if snapshot.step == 0 else await self._snapshot_provider.load(world_id, 0)
+        opening = WorldSetup.from_dict(step_zero.setup).characters if step_zero and step_zero.setup else ()
+        return await snapshot_definitions(snapshot, opening, self._snapshot_provider)
+
     async def character_profiles(self, world_id: str) -> dict[str, AgentProfile]:
-        """Per-character profiles, public identity and inner life; empty for a world with no setup."""
-
-        async def read() -> dict[str, AgentProfile] | None:
-            setup = await self.world_setup(world_id)
-            return {d.agent_id: agent_profile(d) for d in setup.characters} if setup else None
-
-        profiles = await self._confirmed_table(self._profile_cache, world_id, read)
-        return profiles if profiles is not None else {}
+        """Profiles of the opening cast and every character introduced by the latest commit."""
+        definitions = await self._character_definitions(world_id)
+        return {aid: agent_profile(d) for aid, d in definitions.items()}
 
     async def character_identities(self, world_id: str) -> dict[str, CharacterIdentity]:
-        """The characters' public identities; empty for a world with no setup."""
-
-        async def read() -> dict[str, CharacterIdentity] | None:
-            setup = await self.world_setup(world_id)
-            if setup is None:
-                return None
-            return {
-                d.agent_id: CharacterIdentity(
-                    agent_id=d.agent_id,
-                    name=d.soul.name,
-                    gender=d.soul.gender,
-                    age=d.soul.age,
-                    role=d.soul.role,
-                    background=d.soul.background,
-                    appearance=d.soul.appearance,
-                    color=d.soul.color,
-                )
-                for d in setup.characters
-            }
-
-        identities = await self._confirmed_table(self._character_identity_cache, world_id, read)
-        return identities if identities is not None else {}
+        """Public identities for resolving references on the committed timeline."""
+        definitions = await self._character_definitions(world_id)
+        return {
+            aid: CharacterIdentity(
+                agent_id=aid,
+                name=d.soul.name,
+                gender=d.soul.gender,
+                age=d.soul.age,
+                role=d.soul.role,
+                background=d.soul.background,
+                appearance=d.soul.appearance,
+                color=d.soul.color,
+            )
+            for aid, d in definitions.items()
+        }
 
     async def npc_identities(self, world_id: str) -> dict[str, NpcIdentity] | None:
         """The NPCs' public identities; None for a world with no setup."""

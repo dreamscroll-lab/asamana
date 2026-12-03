@@ -40,13 +40,15 @@ class EventSequencer:
         actions: List[Dict[str, Any]],
         injections: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
-        """One step's events (``engine.step_record``) in emission order, each stamped with its
-        seq: delivered messages → broadcasts → actions → injections. Arrivals were emitted last
-        step, so they precede this step's actions; a death broadcast lands on step+1, so its seq
-        trails the victim's terminal action. The single owner of intra-step ordering; minted at
-        assembly, the only point with a deterministic total order.
+        """Stamp one step's events with their order on the timeline.
+
+        Agent additions follow delivered messages and broadcasts. They precede actions because
+        added agents can act or be addressed that step. Other injections follow actions.
+        A death broadcast lands on step+1, after the victim's terminal action.
         """
-        ordered = [*messages, *broadcasts, *actions, *injections]
+        agent_additions = [event for event in injections if event.get("added_agent_id") is not None]
+        other_injections = [event for event in injections if event.get("added_agent_id") is None]
+        ordered = [*messages, *broadcasts, *agent_additions, *actions, *other_injections]
         for event in ordered:
             event["seq"] = self._next_seq()
         return ordered
