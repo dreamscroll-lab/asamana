@@ -7,8 +7,9 @@ apply time (``_permits``):
 
 - The human director (``Author.DIRECTOR``): may change existing people, errand bodies (``Npc``) and things.
 - The narrative editor (``Author.SYSTEM``): may introduce a background character, place a
-  new thing, or change / destroy an unheld thing on the ground. Anything
-  agents have their own causal claim on (life, injuries, location, held things) is off limits.
+  new thing, change / destroy an unheld thing on the ground, or revise an active agent's
+  existing condition while the observed condition and location still match. Anything
+  agents have their own causal claim on (vitality, location, held things) is off limits.
 
 Don't move this table back into ``NarrativeEditor``: the editor generates in the background, and a
 thing on the ground at generation time may be picked up by landing time. Only the check at
@@ -37,7 +38,7 @@ normal death). So this module leaves death cleanup alone; redoing it would send 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -139,6 +140,10 @@ class ConditionMutation(_MutationBase):
     body_id: str
     description: str = ""
     confined: bool = False   # see BodyCondition.confined; ignored when lifting
+
+    # The editor may only revise the condition and location it observed while planning.
+    expected_condition: BodyCondition | None = None
+    expected_location_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -314,7 +319,7 @@ class WorldMutationChannel:
 
         ``author`` has no default: a default would silently grant a permission level.
         """
-        if not self._permits(author, mutation):
+        if not self._permits(author, mutation, agents):
             logger.warning(
                 "world_mutation_forbidden",
                 extra={"kind": type(mutation).__name__, "author": author.value, "step": step},
@@ -332,10 +337,24 @@ class WorldMutationChannel:
             )
             return None
 
-    def _permits(self, author: Author, mutation: Mutation) -> bool:
+    def _permits(
+        self, author: Author, mutation: Mutation, agents: Mapping[str, "Agent"],
+    ) -> bool:
         """The only copy of the permission table (see module docstring)."""
         if isinstance(mutation, AddAgentMutation):
             return author is Author.SYSTEM
+        if isinstance(mutation, ConditionMutation):
+            expected = mutation.expected_condition
+            if author is Author.DIRECTOR:
+                return expected is None
+            agent = agents.get(mutation.body_id)
+            return (
+                author is Author.SYSTEM and expected is not None
+                and agent is not None and agent.is_active
+                and agent.personality.state.condition == expected
+                and self._environment.get_body_location(mutation.body_id)
+                == (mutation.expected_location_id or UNPLACED)
+            )
         if author is Author.DIRECTOR:
             return True
         if isinstance(mutation, SpawnMutation):
@@ -642,13 +661,14 @@ class WorldMutationChannel:
     ) -> Audience | None:
         """Apply or lift a lasting condition. Lifting when there's no condition = nothing happens.
 
-        No one is recorded as imposing it. For a person ``until_step=None`` (he can free himself);
-        an Npc can't, so ``None`` would be permanent and it falls back to a fixed duration.
+        A revision preserves the original source and lifetime. A newly imposed condition
+        stays until lifted, except on an Npc where it expires.
         """
-        description = mutation.description.strip()
-        where = self._environment.get_body_location(mutation.body_id)
-        observed = (Observed(location_id=where, text=mutation.observation),)
+        expected = mutation.expected_condition
+        description = mutation.description if expected is not None else mutation.description.strip()
         if self._environment.is_npc(mutation.body_id):
+            where = self._environment.get_body_location(mutation.body_id)
+            observed = (Observed(location_id=where, text=mutation.observation),)
             npc = self._environment.get_npc(mutation.body_id)
             if npc is None or (not description and npc.condition is None):
                 return None
@@ -670,15 +690,24 @@ class WorldMutationChannel:
             return None
         if not description and agent.personality.state.condition is None:
             return None
+        condition = None
+        if description:
+            if expected is None:
+                condition = BodyCondition(description=description, since_step=step, confined=mutation.confined)
+            else:
+                condition = replace(expected, description=description, confined=mutation.confined)
+        return self._agent_condition_effect(mutation.body_id, condition, mutation.observation)
+
+    def _agent_condition_effect(
+        self, agent_id: str, condition: BodyCondition | None, observation: str,
+    ) -> Audience:
         return Audience(
-            observed=observed,
+            observed=(Observed(location_id=self._environment.get_body_location(agent_id), text=observation),),
             effect=TargetAgentEffect(
-                agent_id=mutation.body_id,
-                factual_memory=mutation.observation,
-                condition_set=BodyCondition(
-                    description=description, since_step=step, confined=mutation.confined,
-                ) if description else None,
-                condition_cleared=not description,
+                agent_id=agent_id,
+                factual_memory=observation,
+                condition_set=condition,
+                condition_cleared=condition is None,
             ),
             # Like vitality: carried entirely in the effect.
             world_changed=False,

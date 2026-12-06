@@ -5,7 +5,7 @@ The world has two authors with completely asymmetric permissions:
 - ``NarrativeEditor`` (``engine/narrative_editor.py``): the automated LLM narrative editor, bound by its design
   charter. It has a pacing gate and a quota, can only grow injections out of the narrative brief, only adds
   pressure and never resolves anything. Through ``WorldMutationChannel`` it can introduce a
-  background character, place a thing, or touch an unheld thing on the ground.
+  background character, revise an existing character condition, place a thing, or change an unheld thing on the ground.
 - ``DirectorChannel`` (``engine/director.py``): the human director, bound by none of those, who
   can change any world state of people and things through the same ``WorldMutationChannel``.
 
@@ -20,8 +20,7 @@ This module holds what the two genuinely share:
    same two existing channels.
 3. ``InjectionDispatcher``: sends a validated injection into the broadcast / message / world
    mutation channels and reports where it landed and whom it reached. Permissions live in
-   ``WorldMutationChannel._permits``, so dispatch doesn't branch by author. Don't keep two
-   copies: a fix would land in one and not the other.
+   ``WorldMutationChannel._permits``.
 
 There is deliberately no shared ledger (see ``InjectionLedger``).
 """
@@ -349,7 +348,8 @@ class InjectionDispatcher:
         something that didn't happen).
 
         Order: mutation → broadcast → message, since broadcasts and messages often talk about the
-        change. A failing channel fails alone: a partial result beats losing it all.
+        change. An editor agent-state change must land before any part of its correction is told. Other
+        channels can land independently.
         """
         dispatched: set[str] = set()
         touched: list[str] = []
@@ -357,11 +357,16 @@ class InjectionDispatcher:
         observations: list[Observed] = []
         added_agent_id: str | None = None
 
+        from engine.world_mutation import ConditionMutation
+
         for mutation in mutations:
             # The channel reports whom it reached. Don't guess via getattr("body_id"):
             # EntityMutation has no such field, so a torn letter would report "reached nobody".
             outcome = await self._mutations.apply(mutation, step=step, agents=agents, author=author)
             if outcome is None:
+                # An editor agent-state change is committed first: the rest of this beat describes its change.
+                if author is Author.SYSTEM and isinstance(mutation, ConditionMutation):
+                    return None
                 continue
             if outcome.added_agent_id is not None:
                 added_agent_id = outcome.added_agent_id

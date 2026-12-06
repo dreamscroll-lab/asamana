@@ -184,6 +184,7 @@ _REJECTION_NOTES: dict[str, str] = {
     "send_recipients_unresolvable": "SEND_MESSAGE 的收件人序号不在「我能触及的人」名单上",
     "send_without_channel": "SEND_MESSAGE 既没指名收件人，也没选向此处众人发送（message_announce）",
     "message_required": "SEND_MESSAGE 没有写 message_content，没有要送出的原话",
+    "move_while_confined": "我此刻行动自由受限制，无法自行前往别处，不可选 MOVE",
     "move_without_destination": "MOVE 的去处要填「我可前往」里的序号，我没填，或填的序号不在这份名单上",
     "errand_without_bearer": "ERRAND 要填「此处可接受任务指派的人」里替我完成任务的人，我没填，或填的序号不在这份名单上",
     "errand_without_destination": "ERRAND 的去处要填「我可前往」里的序号，我没填，或填的序号不在这份名单上",
@@ -1018,7 +1019,11 @@ class DecisionEngine:
             logger.info("decision_no_action", extra={"agent_id": agent_id, "step": step})
             return _Attempt(DecisionResult.no_action(), reply)
 
-        selection, rejection = self._parse_selection(payload, candidates, packet, held_back=held_back)
+        condition = personality.state.condition
+        selection, rejection = self._parse_selection(
+            payload, candidates, packet, held_back=held_back,
+            confined=condition is not None and condition.confined,
+        )
         if selection is None:  # _parse_selection already recorded the reason on the trace
             logger.warning("decision_unparseable", extra={"agent_id": agent_id, "step": step})
             return _Attempt(DecisionResult.failed(), reply, rejection)
@@ -1441,7 +1446,9 @@ class DecisionEngine:
                 if spatial.visible_npcs
                 else talk_out + "COVERT / PHYSICAL 也不能以人为对象。"
             )
-        if not spatial.reachable_locations:
+        if personality.state.condition is not None and personality.state.condition.confined:
+            restrictions.append(_REJECTION_NOTES["move_while_confined"] + "。")
+        elif not spatial.reachable_locations:
             restrictions.append("无处可前往：不可选 MOVE。")
         if not spatial.visible_entities and not touchable:
             restrictions.append("眼前没有任何东西、也无人在场：不可选 PHYSICAL。")
@@ -1589,6 +1596,7 @@ class DecisionEngine:
         packet: PerceptionPacket | None = None,
         *,
         held_back: frozenset[ActionType] = frozenset(),
+        confined: bool = False,
     ) -> tuple[LLMSelection | None, str]:
         """The selection, and why it was rejected ("" when it wasn't, or no reason was given)."""
         # Accepts a parsed dict (from _llm_select) or a raw string (tests pass JSON text directly).
@@ -1602,6 +1610,8 @@ class DecisionEngine:
         if not 0 <= raw_index < len(candidates):
             return _reject("selected_index_out_of_range"), "selected_index_out_of_range"
         chosen = candidates[raw_index]
+        if confined and chosen.action_type is ActionType.MOVE:
+            return _reject("move_while_confined"), "move_while_confined"
         if chosen.action_type in held_back:
             return _reject("action_type_cooling_down"), "action_type_cooling_down"
         applicable = _action_fields(chosen.action_type) | _DECISION_FIELDS

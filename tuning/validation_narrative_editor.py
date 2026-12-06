@@ -81,8 +81,8 @@ def _check_plan(outputs: dict, raw: dict | None) -> list[str]:
     if isinstance(raw, dict) and not str(raw.get("reason", "")).strip():
         v.append("缺少 reason(reason-first lite-CoT 前置字段)")
     bc, msg = plan.get("broadcast"), plan.get("message")
-    if not (bc or msg or plan.get("spawn") or plan.get("alter") or plan.get("destroy")):
-        v.append("事件无任何通道(spawn/alter/destroy/broadcast/message 皆 null)")
+    if not (bc or msg or plan.get("spawn") or plan.get("alter") or plan.get("destroy") or plan.get("alter_agent")):
+        v.append("事件无任何通道(spawn/alter/destroy/alter_agent/broadcast/message 皆 null)")
     if bc:
         sev = _enum_value(bc.get("severity", ""))
         if sev not in _VALID_SEVERITY:
@@ -117,6 +117,11 @@ def _check_leaks(outputs: dict, prompt_text: str, agent_ids: set[str], location_
         texts.append(plan["broadcast"].get("content", ""))
     if plan.get("message"):
         texts.append(plan["message"].get("content", ""))
+    change = plan.get("alter_agent")
+    if change:
+        texts.append(change["observation"])
+        if change["condition"]:
+            texts.append(change["condition"])
     for slot in ("spawn", "alter", "destroy"):
         thing = plan.get(slot) or {}
         texts.extend(str(thing.get(k, "")) for k in ("name", "description", "content", "observation"))

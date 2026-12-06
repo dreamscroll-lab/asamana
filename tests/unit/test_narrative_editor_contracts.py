@@ -270,9 +270,9 @@ def _imported_modules(filepath: str) -> set[str]:
 
 
 def test_e6_private_effect_channel_is_a_separate_module() -> None:
-    """The editor can plan ground-object changes and the introduction of new characters.
+    """The editor can plan ground-object changes, condition corrections and character introductions.
 
-    The allowlist keeps existing people's vitality, location and condition under the director's
+    The allowlist keeps existing people's vitality and location under the director's
     control. The channel separately enforces those permissions at application time.
     """
     import ast
@@ -285,7 +285,7 @@ def test_e6_private_effect_channel_is_a_separate_module() -> None:
         for alias in node.names
     }
     assert imported <= {
-        "EntityMutation", "AddAgentMutation", "Mutation", "SpawnMutation",
+        "EntityMutation", "AddAgentMutation", "ConditionMutation", "Mutation", "SpawnMutation",
         "parse_entity_mutation", "parse_spawn",
     }, (
         f"NarrativeEditor 导入了 {imported}。编辑器可以引入配角和改变地上的物件，"

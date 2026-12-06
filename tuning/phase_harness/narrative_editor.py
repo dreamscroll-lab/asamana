@@ -1,7 +1,7 @@
 """NarrativeEditor narrative event injection dry-run
 
 kind=gate → _decide_injection (pacing gate: should an event be injected now; reason-first JSON)
-kind=plan → _generate_injection_plan (event generation: entity spawn/alter/destroy + broadcast/message channels + content)
+kind=plan → _generate_injection_plan (event generation: world changes, broadcasts and messages)
 Each is one NARRATIVE_EDITOR LLM call, captured by the traced router. The briefing
 (_build_narrative_summary) is driven by seeded InMemory snapshots that follow the narrative;
 the narrative theme comes from the restored world's setup. Zero
@@ -175,6 +175,14 @@ def _injection_plan_view(plan, directory) -> dict[str, Any] | None:
         "content": plan.alter.new_content,
         "observation": plan.alter.observation,
     }
+    change = plan.alter_agent
+    if change is not None:
+        view["alter_agent"] = {
+            "person_name": directory.agent_name(change.body_id),
+            "condition": change.description or None,
+            "confined": change.confined,
+            "observation": change.observation,
+        }
     view["destroy"] = None if plan.destroy is None else {
         "entity_name": directory.entity_name(plan.destroy.entity_id),
         "observation": plan.destroy.observation,

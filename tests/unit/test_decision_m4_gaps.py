@@ -36,6 +36,7 @@ from agent.personality import (
     StateLayer,
 )
 from core.interfaces.action import ActionType, ErrandTaskType
+from core.interfaces.condition import BodyCondition
 from core.interfaces.entity import WorldEntity, WorldEntityType
 from engine.environment import EnvironmentSystem
 from core.interfaces.message import Message
@@ -687,6 +688,33 @@ def _capture_calls(engine, payloads: List[str]) -> List[list]:
 
     engine._llm_router.complete_with_retry = _sequenced  # type: ignore[method-assign]
     return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confined,repeat_move", [(True, False), (True, True), (False, False)])
+async def test_confined_move_uses_the_semantic_retry(container, confined: bool, repeat_move: bool) -> None:
+    personality = _make_personality()
+    personality.set_condition(BodyCondition(description="腿上有伤", confined=confined))
+    engine = DecisionEngine(container.llm_router)
+    move = json.dumps({
+        "selected_index": next(i for i, choice in enumerate(_ACTION_SPACE) if choice.action_type is ActionType.MOVE),
+        "destination_index": 1, "action_description": "前往大门",
+    })
+    seen = _capture_calls(engine, [move, move if repeat_move else _OBJECTLESS_REST_COMPLETE])
+    packet = _make_packet(reachable_location_ids=["gate"])
+    result = await engine.decide(personality=personality, packet=packet)
+
+    if not confined:
+        assert len(seen) == 1
+        assert result.action is not None and result.action.action_type is ActionType.MOVE
+        return
+    assert len(seen) == 2
+    assert "不可选 MOVE" in seen[0][-1].content
+    assert "不可选 MOVE" in seen[1][-1].content
+    if repeat_move:
+        assert result.status is DecisionStatus.FAILED and result.action is None
+    else:
+        assert result.action is not None and result.action.action_type is ActionType.REST
 
 
 @pytest.mark.asyncio

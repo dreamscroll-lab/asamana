@@ -6,8 +6,7 @@ Contract (see the engine/narrative_editor.py module docstring):
 - Data-driven: no EventCategory / AgentEventType / GlobalEventType enums
 - The LLM picks the channels (broadcast / message fields in its JSON output)
 - Multiple channels may be used together
-- Private effects: world mutations go through engine/world_mutation.py; NarrativeEditor may only touch unheld
-  entities on the ground
+- World mutations go through engine/world_mutation.py
 - Agents react autonomously
 - Communication goes only through BroadcastChannel / MessageSystem
 """
@@ -28,6 +27,7 @@ from agent.memory import MemorySystem
 from agent.need import NeedEngine
 from agent.personality import PersonalityLayer, SoulLayer
 from agent.relation import RelationSystem
+from core.interfaces.condition import BodyCondition
 from core.interfaces.llm import LLMMessage, LLMResponse, LLMScene
 from core.interfaces.perception import Broadcast, BroadcastType
 from core.prompts import PHENOMENON_DEFINITION
@@ -1079,7 +1079,6 @@ async def test_characters_block_marks_the_dead_and_drops_their_living_attrs(cont
     """The dead are marked "已死亡" in the brief, with no location/vitality/situation (a leftover
     "生命垂危" would contradict the death notice); dead background characters don't count toward the
     distribution."""
-    from core.interfaces.condition import BodyCondition
 
     world_id = "world-1"
     dead = _build_agent(container, world_id=world_id, agent_id="a1", name="李建成")
@@ -1131,7 +1130,6 @@ async def test_characters_block_puts_where_and_how_they_are_before_the_profile(c
     """Location, vitality and situation follow the identity header, ahead of background and other
     profile fields. Buried after a long background, they'd land in the middle, where attention is
     weakest."""
-    from core.interfaces.condition import BodyCondition
 
     world_id = "world-1"
     bound = _build_agent(container, world_id=world_id, agent_id="a1", name="李建成",
@@ -1861,6 +1859,116 @@ async def test_malformed_entity_slots_are_dropped(container, things) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("fields", "replacement", "confined"), [
+    ({"condition": "指尖仍发麻", "confined": False}, "指尖仍发麻", False),
+    ({"condition": "双腿仍发麻"}, "双腿仍发麻", True),
+    ({"confined": False}, "浑身麻痹", False),
+    ({"condition": None}, None, False),
+])
+async def test_editor_can_replace_or_clear_an_existing_condition(
+    container, fields: dict, replacement: str | None, confined: bool,
+) -> None:
+    env, agents, directory = _ground_world(container)
+    person = agents["a1"]
+    person.personality.set_condition(BodyCondition(
+        "浑身麻痹", source_agent_id="a2", since_step=1, until_step=4, confined=True,
+    ))
+    vitality = person.personality.state.vitality
+    router = _EventRouter([_gate(), _plan_json(alter_agent={
+        "person": 1, "vitality": 0, "location": "market", "observation": "肢体可以活动了。",
+        **fields,
+    })])
+    system = _narrative_editor(container, router=router, directory=directory, environment=env)
+    plan = await system._generate_plan(
+        1, _world_time(), "world-1", agents, _locations_of(agents), env.space, (), {}, guide=None,
+    )
+    assert plan is not None
+    assert "浑身麻痹" in router.calls[-1][1][-1].content
+    committed = await system._commit_plan(plan, 2, agents)
+    assert committed is not None and committed.record.dispatched_to == ["mutation"]
+    assert committed.target_ids == ("a1",)
+    assert any(o.text == "肢体可以活动了。" for o in committed.observations)
+    assert person.personality.state.vitality == vitality
+    assert env.get_body_location("a1") == "palace"
+    condition = person.personality.state.condition
+    if replacement:
+        assert condition == BodyCondition(
+            replacement, source_agent_id="a2", since_step=1, until_step=4, confined=confined,
+        )
+        assert not person.expire_condition(3)
+        assert person.expire_condition(4)
+        assert person.personality.state.condition is None
+    else:
+        assert condition is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["condition", "location"])
+async def test_editor_discards_stale_condition_correction_before_announcing_it(container, change: str) -> None:
+    env, agents, directory = _ground_world(container)
+    person = agents["a1"]
+    person.personality.set_condition(BodyCondition("双手被反绑", confined=True))
+    router = _EventRouter([_gate(), _plan_json(
+        alter_agent={"person": 1, "condition": None, "observation": "绳结松了。"},
+        broadcast={"content": "绳结松了。", "severity": "low"},
+        destroy={"entity": _ground_index(env, "notice"), "observation": "告示碎了。"},
+    )])
+    bc = BroadcastChannel()
+    system = _narrative_editor(container, router=router, directory=directory, environment=env, broadcast_channel=bc)
+    plan = await system._generate_plan(
+        1, _world_time(), "world-1", agents, _locations_of(agents), env.space, env.all_live_entities(), {}, guide=None,
+    )
+    assert plan is not None and plan.destroy is not None
+    if change == "condition":
+        person.personality.set_condition(BodyCondition("脚踝扭伤", since_step=2))
+    else:
+        env.move_body(body_id="a1", location_id="market")
+        person.personality.update_location(location="market")
+    expected = person.personality.state.condition
+    assert await system._commit_plan(plan, 2, agents) is None
+    assert person.personality.state.condition == expected
+    assert not bc.peek_pending()
+    assert not env.get_entity("notice").is_destroyed
+    assert not system.list_injections()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("slot", "reason"), [
+    ({"person": 1, "vitality": 0, "observation": "绳结松了。"}, "missing_state_fields"),
+    ({"person": 1, "condition": {}, "observation": "绳结松了。"}, "invalid_condition"),
+    ({"person": 1, "condition": "  ", "confined": False, "observation": "绳结松了。"}, "invalid_condition"),
+    ({"person": 1, "condition": None, "confined": True, "observation": "绳结松了。"}, "clear_while_confined"),
+    ({"person": 9, "condition": None, "observation": "绳结松了。"}, "invalid_person_index"),
+    ({"person": 1.9, "condition": None, "observation": "绳结松了。"}, "invalid_person_index"),
+    ({"person": 1.0, "condition": None, "observation": "绳结松了。"}, "invalid_person_index"),
+])
+async def test_editor_drops_invalid_condition_corrections(
+    container, slot: dict, reason: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    env, agents, directory = _ground_world(container)
+    original = BodyCondition("双手被反绑", confined=True)
+    agents["a1"].personality.set_condition(original)
+    router = _EventRouter([_gate(), _plan_json(
+        alter_agent=slot, broadcast={"content": "绳结松了。", "severity": "low"},
+    )])
+    broadcast_channel = BroadcastChannel()
+    system = _narrative_editor(
+        container, router=router, directory=directory, environment=env, check_interval=1,
+        broadcast_channel=broadcast_channel,
+    )
+    assert await _run_check(
+        system, current_step=1, world_time=_world_time(), world_id="world-1", all_agents=agents, space=env.space,
+    ) is None
+    assert agents["a1"].personality.state.condition == original
+    assert not broadcast_channel.peek_pending()
+    assert [
+        record.__dict__["reason"]
+        for record in caplog.records
+        if record.levelname == "WARNING" and record.message == "alter_agent_rejected"
+    ] == [reason]
+
+
+@pytest.mark.asyncio
 async def test_a_thing_picked_up_before_commit_is_spared_but_the_broadcast_still_goes(container) -> None:
     from core.interfaces.action import EntityStateChange
     from core.interfaces.entity import EntityPresence, WorldEntity, WorldEntityType
@@ -2085,7 +2193,9 @@ async def test_a_guide_only_tells_so_world_changes_in_its_plan_are_ignored(conta
     from engine.narrative_editor import _Guide
 
     env, agents, directory = _ground_world(container)
+    agents["a1"].personality.set_condition(BodyCondition("双手被反绑", confined=True))
     router = _EventRouter([_plan_json(
+        alter_agent={"person": 1, "condition": None, "observation": "绳结松了。"},
         message={"recipients": [1], "content": "西市地上有一把短刀。"},
         spawn={"location": 1, "entity_type": "item", "name": "血书", "description": "一封血书",
                "content": "", "observation": "地上多了一封血书"},

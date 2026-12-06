@@ -6,8 +6,8 @@ per-kind exhaustive tripwire ``test_no_mutation_kind_can_change_the_world_unnoti
 mutation kind must provide a sample in that table or the test fails. Delivery isn't left to each
 kind's discretion.
 
-Another group pins the per-author permission table: the LLM editor (``Author.SYSTEM``) may only
-make things, and may only touch unheld things lying on the ground.
+Per-author permissions bound editor changes to character introductions, existing conditions
+and things on the ground.
 
 Three more fixed boundaries: a kill must flip is_active (or you get a walking corpse); a
 relocation must write both copies of the position truth (or others see him here while he thinks
@@ -35,6 +35,7 @@ from agent.personality import (
 )
 from agent.relation import RelationSystem
 from core.interfaces.action import ActionTarget, ActionType, EntityStateChange, ErrandOrder
+from core.interfaces.condition import BodyCondition
 from core.interfaces.llm import IndexedRef, LLMRouter, LLMScene
 from engine.clock import WorldTime, WorldTimeConfig
 from engine.directory import LiveWorldDirectory
@@ -190,8 +191,11 @@ def _spy_on_memory_situation(agent: Agent) -> list:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", typing.get_args(Mutation), ids=lambda k: k.__name__)
-async def test_no_mutation_kind_can_change_the_world_unnoticed(container, kind) -> None:
+@pytest.mark.parametrize(("kind", "author"), [
+    pytest.param(kind, Author.SYSTEM if kind is AddAgentMutation else Author.DIRECTOR, id=kind.__name__)
+    for kind in typing.get_args(Mutation)
+] + [pytest.param(ConditionMutation, Author.SYSTEM, id="editor-condition")])
+async def test_no_mutation_kind_can_change_the_world_unnoticed(container, kind: type, author: Author) -> None:
     """After every mutation kind lands, someone must know it happened: a per-kind exhaustive tripwire.
 
     `observation` is required on the author side, but delivery is hand-written per kind, so a kind
@@ -247,6 +251,9 @@ async def test_no_mutation_kind_can_change_the_world_unnoticed(container, kind) 
         return
 
     channel, _ = _channel(environment, container)
+    existing = BodyCondition("双手被反绑", confined=True)
+    if kind is ConditionMutation and author is Author.SYSTEM:
+        agent.personality.set_condition(existing)
     samples: dict[type, Mutation] = {
         EntityMutation: EntityMutation(observation="兵符裂作两半。", entity_id="seal", new_state="broken"),
         SpawnMutation: SpawnMutation(
@@ -263,7 +270,13 @@ async def test_no_mutation_kind_can_change_the_world_unnoticed(container, kind) 
         ),
     }
 
-    assert await channel.apply(samples[kind], step=4, agents={"a1": agent}, author=Author.DIRECTOR) is not None
+    mutation = samples[kind]
+    if kind is ConditionMutation and author is Author.SYSTEM:
+        mutation = ConditionMutation(
+            observation="李世民手上的绳索松开了。", body_id="a1",
+            expected_condition=existing, expected_location_id="palace",
+        )
+    assert await channel.apply(mutation, step=4, agents={"a1": agent}, author=author) is not None
     assert await _cognitive_trace(environment, agent, step=4), (
         f"{kind.__name__} 改了世界却没有任何人知道"
     )
@@ -794,7 +807,7 @@ async def test_spawn_of_an_unknown_kind_changes_nothing(container) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Permission table: the LLM editor may only make things, and only touch unheld things on the ground
+# Per-author permissions
 # ---------------------------------------------------------------------------
 
 
@@ -851,7 +864,7 @@ async def test_system_author_can_destroy_a_thing_lying_on_the_ground(container) 
     VitalityMutation(observation="李世民中了一箭。", body_id="a1", effect=VitalityEffect.WOUND),
     RelocateMutation(observation="李世民出现在西市。", body_id="a1", location_id="market"),
     ConditionMutation(observation="李世民被人反绑了双手。", body_id="a1", description="双手被反绑"),
-], ids=["destroy-held", "alter-held", "unknown", "vitality", "relocate", "condition"])
+], ids=["destroy-held", "alter-held", "unknown", "vitality", "relocate", "condition-without-existing-state"])
 async def test_system_author_is_refused_everything_else(container, mutation) -> None:
     environment = _env_with_ground_and_held_items()
     agent = _make_agent(container, agent_id="a1", name="李世民", location="palace")

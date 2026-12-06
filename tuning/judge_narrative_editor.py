@@ -134,6 +134,12 @@ def _plan_block(plan: dict | None) -> str:
             if alter.get(key)
         )
         lines.append(f"alter(改「{alter.get('entity_name')}」·{changes}):{alter.get('observation', '')}")
+    change = plan.get("alter_agent")
+    if change:
+        condition = change["condition"]
+        state = condition or "解除"
+        mark = "，行动自由受限制" if change["confined"] else ""
+        lines.append(f"alter_agent({change['person_name']}·处境{state}{mark}):{change['observation']}")
     destroy = plan.get("destroy")
     if destroy:
         lines.append(f"destroy(毁「{destroy.get('entity_name')}」):{destroy.get('observation', '')}")
@@ -170,7 +176,7 @@ def _plan_prompt(meta: dict, outputs: dict, det: dict) -> str:
         "3. craft(通道与轻重)——出现以下即扣:通道错配(面向众人的公开动静却只发 message、只该一人察觉的"
         "却全域广播)、severity/urgency 与事件轻重明显不符、message 内容以**第三人称**指称收件人(应是直接面向其)、"
         "广播 / 消息里说有东西出现、被改或被毁,却没用 spawn / alter / destroy 让它真的发生。\n"
-        "4. discipline(作者层纪律)——出现以下即扣:把伤亡/重大状态变化写成**既成机制事实**而非'他人感知到'、"
+        "4. discipline(作者层纪律)——出现以下即扣:无依据地更改已有处境、仅靠广播或消息宣称处境已改变、擅自改变生命值或生死、"
         "一锤定音直接**化解**张力或替人物做决定(含用造出 / 改动 / 毁掉一件东西了结张力)、"
         "喧宾夺主盖过人物自主、与【已注入事件】同批人/同手法**重复**。\n\n"
         "## 严格输出 JSON(reason 在前):\n"

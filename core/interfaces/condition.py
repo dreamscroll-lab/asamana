@@ -16,15 +16,10 @@ Why a description and no taxonomy
 No ``ConditionKind`` enum: the space of states is open-ended, and a closed taxonomy would force
 the judge to cram "knocked out" into "restrained".
 
-No capability consequences ("which ActionTypes this blocks") either: whether a bound person can
-still eavesdrop is situational interpretation (CLAUDE.md §5), and every adjudicated reader of a
-condition has an LLM present. A consequence set frozen at write time would keep applying after
-the guard has walked off.
-
-The one structural flag is ``confined``: whether the condition restricts freedom of action.
-Whoever writes the condition (the physical judge, the director) decides it with the LLM, and
-``render_condition`` states it beside the description. It can't go stale: a condition is
-replaced or cleared whole, the flag with it.
+The structural flag ``confined`` restricts freedom of action. An agent choosing MOVE while
+confined must choose again. Other actions, such as listening or trying to break free,
+depend on the situation and remain available for adjudication. Replacing or clearing the
+condition updates its description and flag together.
 
 No free ``dict[str, str]`` state bag either: the engine would end up string-matching a
 schemaless field. The narrative axis is open; the structural axis is not.
