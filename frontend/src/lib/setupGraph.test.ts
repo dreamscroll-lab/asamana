@@ -18,6 +18,7 @@ describe("setupGraph", () => {
       narrative_theme: "",
       opening_time: { era_name: "", start_year: 1, start_month: 1, start_day: 1, start_hour: 6 },
       seconds_per_step: 3600,
+      step_seconds_range: [3600, 14400],
       characters: [character("a", true), character("b", false)],
       historical_events: [], sub_places: [],
       relations: [{

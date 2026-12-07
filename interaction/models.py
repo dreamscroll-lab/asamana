@@ -298,6 +298,7 @@ class SetupView:
     """A world's complete revisable setup, read-only after confirmation."""
 
     seconds_per_step: int
+    step_seconds_range: tuple[int, int]
     narrative_theme: str = ""
     opening_time: dict[str, Any] = field(default_factory=dict)
     characters: list[CharacterSetupView] = field(default_factory=list)

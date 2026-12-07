@@ -3,13 +3,9 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import type { SetupView } from "../../types";
 import { BTN, BTN_PRIMARY } from "../buttonStyles";
 import { SETUP_INPUT } from "./styles";
-import { MIN_HOURS_PER_STEP, MAX_HOURS_PER_STEP } from "../../lib/contract";
 import { durationLabel } from "../../lib/duration";
 
-const HOURS = Array.from(
-  { length: MAX_HOURS_PER_STEP - MIN_HOURS_PER_STEP + 1 },
-  (_, i) => MIN_HOURS_PER_STEP + i,
-);
+const SECONDS_PER_HOUR = 3600;
 
 type Lore = Pick<SetupView, "narrative_theme" | "opening_time" | "seconds_per_step">;
 
@@ -23,6 +19,15 @@ export default function LorePanel({ setup, editable, onSave, onEditingChange, re
   const [draft, setDraft] = useState<Lore | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [minStepSeconds, maxStepSeconds] = setup.step_seconds_range;
+  const stepOptions = Array.from(
+    { length: (maxStepSeconds - minStepSeconds) / SECONDS_PER_HOUR + 1 },
+    (_, index) => minStepSeconds + index * SECONDS_PER_HOUR,
+  );
+  const savedStepOutOfRange = setup.seconds_per_step < minStepSeconds || setup.seconds_per_step > maxStepSeconds;
+  const stepOutOfRange = draft !== null && (
+    draft.seconds_per_step < minStepSeconds || draft.seconds_per_step > maxStepSeconds
+  );
   function close() {
     setDraft(null);
     setError("");
@@ -30,7 +35,7 @@ export default function LorePanel({ setup, editable, onSave, onEditingChange, re
   }
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!draft || busy) return;
+    if (!draft || busy || stepOutOfRange) return;
     setBusy(true);
     setError("");
     try {
@@ -51,9 +56,14 @@ export default function LorePanel({ setup, editable, onSave, onEditingChange, re
     {draft ? <label className="flex items-center gap-2">
       <span>每步时长 ·</span>
       <select aria-label="每步时长" className={SETUP_INPUT} disabled={busy}
-        value={draft.seconds_per_step / 3600}
-        onChange={(e) => setDraft({ ...draft, seconds_per_step: Number(e.target.value) * 3600 })}>
-        {HOURS.map((hours) => <option key={hours} value={hours}>{durationLabel(hours * 3600)}</option>)}
+        value={draft.seconds_per_step}
+        onChange={(e) => setDraft({ ...draft, seconds_per_step: Number(e.target.value) })}>
+        {!stepOptions.includes(setup.seconds_per_step) && (
+          <option value={setup.seconds_per_step} disabled={savedStepOutOfRange}>
+            {savedStepOutOfRange ? "当前步长超出范围，请重新选择" : durationLabel(setup.seconds_per_step)}
+          </option>
+        )}
+        {stepOptions.map((seconds) => <option key={seconds} value={seconds}>{durationLabel(seconds)}</option>)}
       </select>
     </label> : <span>每步时长 · {durationLabel(setup.seconds_per_step)}</span>}
   </div>;
@@ -91,7 +101,7 @@ export default function LorePanel({ setup, editable, onSave, onEditingChange, re
         {error && <p className="text-xs text-rose-400">{error}</p>}
         <div className="flex justify-end gap-2">
           <button type="button" className={BTN} disabled={busy} onClick={close}>取消</button>
-          <button type="submit" className={BTN_PRIMARY} disabled={busy || !draft.narrative_theme.trim()}>{busy ? "保存中…" : "保存"}</button>
+          <button type="submit" className={BTN_PRIMARY} disabled={busy || stepOutOfRange || !draft.narrative_theme.trim()}>{busy ? "保存中…" : "保存"}</button>
         </div>
       </form> : <dl className="text-sm space-y-3">
         <div><dt className="text-xs text-slate-500">叙事主题</dt><dd className="text-slate-300 whitespace-pre-wrap">{setup.narrative_theme || "未设置"}</dd></div>

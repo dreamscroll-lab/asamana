@@ -108,12 +108,11 @@ DAYS_PER_MONTH = 30
 MONTHS_PER_YEAR = 12
 
 
-# Step length range, in hours only because theme analysis outputs `hours_per_step`; everything
-# downstream works in seconds and doesn't assume whole hours. Authored per world, not per
-# deployment: an overnight upheaval and a decade of decline need different steps. The 24-hour cap
-# keeps a step within one day, so memory recency and need decay stay comprehensible.
+# Changing this range affects narrative pacing, memory recency, and need decay.
+# Base any change on analysis of actual simulation runs.
 MIN_HOURS_PER_STEP = 1
-MAX_HOURS_PER_STEP = 24
+MAX_HOURS_PER_STEP = 4
+# The fallback for generated step lengths must stay within the authoring range.
 DEFAULT_HOURS_PER_STEP = 2
 SECONDS_PER_HOUR = 3600
 DEFAULT_STEP_SECONDS = DEFAULT_HOURS_PER_STEP * SECONDS_PER_HOUR
@@ -123,7 +122,7 @@ STEP_SECONDS_RANGE: tuple[int, int] = (
 
 
 def resolve_step_seconds(raw: object) -> int:
-    """Normalize a step length: invalid or out-of-range falls back to the default. Don't clamp:
+    """Normalize an authored step length: invalid or out-of-range falls back to the default. Don't clamp:
     a runaway 0 or 99 hours would become the most extreme setting while looking deliberate.
     ``int()`` accepts type jitter ("6", 6.0) as field-level coercion.
     """

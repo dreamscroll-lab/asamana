@@ -15,6 +15,7 @@ from agent.personality import EmotionState, EmotionType
 from interaction.application import NarrativeApplication
 from world import WorldCatalog
 from core.interfaces.place import SubPlace
+from engine import clock
 from world.models import (
     SUB_PLACE_LIMIT, HistoricalEventSeed, NpcSeed, RelationSeed, ThemeAnalysis, WorldEntitySeed,
 )
@@ -350,9 +351,10 @@ def test_relations_refuse_bad_seeds(relations: list[SetupRelation]) -> None:
 def test_step_length_must_be_one_the_clock_takes() -> None:
     original = _setup()
     opening = {"era_name": "", "start_year": 1, "start_month": 1, "start_day": 1, "start_hour": 6}
-    setup = original.with_lore("主题", opening, 6 * 3600, places=PLACES)
-    assert setup.lore.seconds_per_step == 6 * 3600
-    for seconds in (0, 25 * 3600, True, 3600.5):
+    minimum, maximum = clock.STEP_SECONDS_RANGE
+    setup = original.with_lore("主题", opening, maximum, places=PLACES)
+    assert setup.lore.seconds_per_step == maximum
+    for seconds in (minimum - 1, maximum + 1, True, 3600.5):
         with pytest.raises(ValueError):
             original.with_lore("主题", opening, seconds, places=PLACES)
 
@@ -487,19 +489,20 @@ async def test_revised_history_becomes_the_backstory_memories(mock_build_contain
 async def test_revised_step_length_prices_the_backstory(mock_build_container, test_config) -> None:
     catalog = WorldCatalog(None)
     world_id, ids = await _built_world(mock_build_container, test_config, catalog)
+    _, maximum = clock.STEP_SECONDS_RANGE
     with _client(mock_build_container, test_config, catalog) as client:
         url = f"/api/worlds/{world_id}/setup/lore"
         current = client.get(f"/api/worlds/{world_id}/setup").json()
         payload = {key: current[key] for key in ("narrative_theme", "opening_time")}
-        saved = client.put(url, json={**payload, "seconds_per_step": 12 * 3600})
+        saved = client.put(url, json={**payload, "seconds_per_step": maximum})
         assert saved.status_code == 200
-        assert saved.json()["seconds_per_step"] == 12 * 3600
-        assert client.put(url, json={**payload, "seconds_per_step": 30 * 3600}).status_code == 400
+        assert saved.json()["seconds_per_step"] == maximum
+        assert client.put(url, json={**payload, "seconds_per_step": maximum + 1}).status_code == 400
         meta = client.get(f"/api/worlds/{world_id}").json()
         assert client.post(f"/api/worlds/{world_id}/confirm").status_code == 200
-    assert meta["seconds_per_step"] == 12 * 3600
-    # 48 hours before the start, at 12 hours a step.
-    assert [m["created_step"] for m in await _seeds(mock_build_container, world_id, ids["Li Shimin"])] == [-4]
+    assert meta["seconds_per_step"] == maximum
+    backstory_step = -round(48 * clock.SECONDS_PER_HOUR / maximum)
+    assert [m["created_step"] for m in await _seeds(mock_build_container, world_id, ids["Li Shimin"])] == [backstory_step]
 
 
 @pytest.mark.asyncio
@@ -911,23 +914,27 @@ def test_an_npc_of_unknown_gender_stays_revisable() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lore_revision_is_persisted_and_locked_on_confirmation(mock_build_container, test_config) -> None:
+async def test_lore_revision_is_persisted_and_locked_on_confirmation(
+    mock_build_container, test_config, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     catalog = WorldCatalog(None)
     world_id, _ = await _built_world(mock_build_container, test_config, catalog)
     original = await WorldSetup.load(mock_build_container.snapshot, world_id)
     original_tension = original.lore.core_tension
     opening = {"era_name": "武德", "start_year": 9, "start_month": 6, "start_day": 4, "start_hour": 7}
-    payload = {"narrative_theme": "信任与选择", "opening_time": opening, "seconds_per_step": 6 * 3600}
+    minimum, maximum = clock.STEP_SECONDS_RANGE
+    payload = {"narrative_theme": "信任与选择", "opening_time": opening, "seconds_per_step": maximum}
     with _client(mock_build_container, test_config, catalog) as client:
         url = f"/api/worlds/{world_id}/setup/lore"
         before_meta = client.get(f"/api/worlds/{world_id}").json()
         before_catalog = dict(catalog.get(world_id))
         for invalid in (
             {**payload, "narrative_theme": " "},
-            {**payload, "seconds_per_step": 25 * 3600},
+            {**payload, "seconds_per_step": maximum + 1},
             {**payload, "seconds_per_step": True},
             {**payload, "seconds_per_step": 3600.5},
             {**payload, "core_tension": "不可修改"},
+            {**payload, "step_seconds_range": [minimum, maximum + 1]},
             {**payload, "opening_time": {**opening, "start_month": 13}},
             {**payload, "opening_time": {**opening, "start_hour": True}},
         ):
@@ -940,6 +947,7 @@ async def test_lore_revision_is_persisted_and_locked_on_confirmation(mock_build_
             assert response.json()[key] == value
         stored = client.get(f"/api/worlds/{world_id}/setup").json()
         assert stored["opening_time"] == opening
+        assert stored["step_seconds_range"] == [minimum, maximum]
         after_catalog = catalog.get(world_id)
         assert after_catalog["theme"] == before_catalog["theme"] == "玄武门之变"
         for field in ("narrative_theme", "core_tension", "opening_time"):
@@ -959,10 +967,14 @@ async def test_lore_revision_is_persisted_and_locked_on_confirmation(mock_build_
 
     snapshot = await mock_build_container.snapshot.load(world_id, 0)
     assert snapshot.world_time["hour"] == opening["start_hour"]
+    narrowed_range = (minimum, maximum - 1)
+    monkeypatch.setattr(clock, "STEP_SECONDS_RANGE", narrowed_range)
+    monkeypatch.setattr("world.setup.STEP_SECONDS_RANGE", narrowed_range)
     application = NarrativeApplication(mock_build_container, test_config, catalog=catalog)
     restored = await application.restore_session(world_id)
     assert restored.setup.lore.narrative_theme == payload["narrative_theme"]
     assert restored.setup.lore.core_tension == original_tension
+    assert restored.setup.lore.seconds_per_step == payload["seconds_per_step"]
     assert restored.clock_config.seconds_per_step == payload["seconds_per_step"]
     for field, value in opening.items():
         assert getattr(restored.clock_config, field) == value
@@ -1007,7 +1019,7 @@ def test_lore_parser_rejects_unknown_fields_and_malformed_time() -> None:
     *({"world_time_config": {key: value}} for key, value in (
         ("start_year", 0), ("start_month", 13), ("start_day", 31), ("start_hour", 24),
         ("start_hour", True), ("start_hour", 1.5), ("era_name", None),
-        ("seconds_per_step", True), ("seconds_per_step", 25 * 3600),
+        ("seconds_per_step", True), ("seconds_per_step", clock.STEP_SECONDS_RANGE[1] + 1),
     )),
 ])
 def test_setup_validation_rejects_invalid_lore(changes: dict[str, object]) -> None:

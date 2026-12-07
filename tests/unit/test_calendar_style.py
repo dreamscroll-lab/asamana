@@ -9,13 +9,12 @@ world's config, exactly like era_name and the start date.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
 from engine.clock import CalendarStyle, WorldTime, WorldTimeConfig, parse_calendar_style
 from world.initializer import WorldInitializer
 from worlds.tiled import TiledWorldConfig
+from tests.unit.world_setups import setup_of
 
 
 def _at(step: int, **kwargs) -> str:
@@ -110,9 +109,7 @@ def test_the_map_supplies_the_style_all_the_way_into_the_clock(container) -> Non
     config = TiledWorldConfig(template="changan_iso")
     assert config.to_runtime_context()["calendar"] == "classical_cn"
 
-    clock = WorldInitializer(container)._clock_config_for(
-        SimpleNamespace(world_name="x", world_time_config={}), config
-    )
+    clock = WorldInitializer(container)._clock_config_for(setup_of({}).lore, config)
     assert clock.calendar is CalendarStyle.CLASSICAL_CN
 
 

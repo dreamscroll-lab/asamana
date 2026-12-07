@@ -8,6 +8,7 @@ import pytest
 from providers.assembly import build_container
 from interaction.application import NarrativeApplication
 from core.interfaces.llm import LLMMessage, LLMProvider, LLMResponse, LLMRouter, LLMScene
+from engine.clock import DEFAULT_HOURS_PER_STEP, MAX_HOURS_PER_STEP, MIN_HOURS_PER_STEP
 from providers.llm.mock import MockLLMProvider
 from world.builder import _canonicalize_agent_locations, _canonicalize_seed_locations, _purge_orphan_references
 from world.builders.agent_generator import AgentGenerator
@@ -765,15 +766,24 @@ def test_the_analyzer_is_not_shown_the_map_s_own_name() -> None:
     assert "大唐" in prompt and "classical_cn" in prompt and "start_hour" in prompt
 
 
+def test_step_duration_prompt_uses_the_authoring_range() -> None:
+    router = LLMRouter({scene: MockLLMProvider(fixed_response="{}") for scene in LLMScene})
+    system, _ = ThemeAnalyzer(router)._build_prompt("any theme", {})
+    authoring_range = f"整数 {MIN_HOURS_PER_STEP}-{MAX_HOURS_PER_STEP}"
+    constraints, output = system.split("【输出】", 1)
+    assert authoring_range in constraints
+    assert authoring_range in output
+
+
 @pytest.mark.parametrize(
     ("authored_hours", "expected_hours"),
     [
-        (6, 6),        # accept the given value
-        (24, 24),      # the upper bound itself is valid
-        (None, 2),     # missing field → default 2 hours
-        (0, 2),        # below the lower bound → default (not clamped to 1)
-        (48, 2),       # above the upper bound → default (not clamped to 24)
-        ("两小时", 2),  # wrong type → default
+        (MIN_HOURS_PER_STEP, MIN_HOURS_PER_STEP),
+        (MAX_HOURS_PER_STEP, MAX_HOURS_PER_STEP),
+        (None, DEFAULT_HOURS_PER_STEP),
+        (MIN_HOURS_PER_STEP - 1, DEFAULT_HOURS_PER_STEP),
+        (MAX_HOURS_PER_STEP + 1, DEFAULT_HOURS_PER_STEP),
+        ("两小时", DEFAULT_HOURS_PER_STEP),
     ],
 )
 def test_step_duration_is_authored_in_hours_and_stored_in_seconds(

@@ -671,6 +671,7 @@ export interface SetupView {
   narrative_theme: string;
   opening_time: OpeningTime;
   seconds_per_step: number;
+  step_seconds_range: [number, number];
   characters: CharacterSetupView[];
   entities: EntitySetupView[];
   npcs: NpcSetupView[];

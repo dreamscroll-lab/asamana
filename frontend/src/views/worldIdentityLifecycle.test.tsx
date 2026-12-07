@@ -78,6 +78,7 @@ const meta: WorldMeta = {
 };
 const setup: SetupView = {
   narrative_theme: "",
+  step_seconds_range: [3600, 14400],
   opening_time: { era_name: "", start_year: 1, start_month: 1, start_day: 1, start_hour: 6 },
   entities: [], npcs: [],
   seconds_per_step: 3600, historical_events: [], relations: [], sub_places: [],

@@ -22,7 +22,6 @@ from engine.clock import (
     WorldTime,
     WorldTimeConfig,
     parse_calendar_style,
-    resolve_step_seconds,
 )
 from engine.directory import LiveWorldDirectory
 from engine.environment import DEFAULT_MAX_NPCS, IN_TRANSIT, EnvironmentSystem
@@ -631,12 +630,7 @@ class WorldInitializer:
                 minimum=0,
                 maximum=23,
             ),
-            # Step duration and the calendar anchor share a source: both are fixed by the world-building theme
-            # analysis and both are read from this world_time_config (already quantized from hours to seconds
-            # at the LLM boundary in _analysis_from_payload; this only reads it back). So it's naturally
-            # frozen: the lore is persisted with the world's setup and restore reads the same copy back, so
-            # a world's time pricing never drifts with deployment config, and no second frozen copy is needed.
-            seconds_per_step=resolve_step_seconds(time_config.get("seconds_per_step")),
+            seconds_per_step=lore.seconds_per_step,
         )
 
 
