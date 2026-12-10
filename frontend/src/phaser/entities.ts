@@ -241,7 +241,9 @@ export class EntityLayer {
     }
   }
 
-  async playEntityTransfers(transfers: readonly EntityTransfer[], current: () => boolean): Promise<void> {
+  async playEntityTransfers(
+    transfers: readonly EntityTransfer[], current: () => boolean, onPickupReady?: () => void,
+  ): Promise<void> {
     const generation = this.transferGeneration;
     for (const t of transfers) {
       if (!current() || generation !== this.transferGeneration) return;
@@ -251,6 +253,8 @@ export class EntityLayer {
       if (!t.from_owner_id && t.to_owner_id) {
         await this.host.preparePickup(t);
         if (!current() || generation !== this.transferGeneration) return;
+        onPickupReady?.();
+        onPickupReady = undefined;
       }
       await this.animateEntityTransfer(t);
       if (!current() || generation !== this.transferGeneration) return;

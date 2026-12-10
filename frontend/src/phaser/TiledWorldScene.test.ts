@@ -14,6 +14,7 @@ import type { AmbientLight } from "./ambient";
 import type { Announcer } from "./announce";
 import type { PostLayer } from "./post";
 import type { HoverTip } from "./hoverTip";
+import type { MapHud } from "./hud";
 import { LIN, MO, SHI, WANG, aimAgents, did, fixtureNpcs, mindless, step, walking, who } from "../lab/scenes/fixtures";
 import { ActionType, Deed, RefKind } from "../lib/contract";
 import type { StepView } from "../types";
@@ -30,10 +31,10 @@ vi.mock("phaser", () => ({ default: {
   },
 } }));
 vi.mock("./recolorPipeline", () => ({ RECOLOR_FX: "recolor", RecolorFX: class {} }));
-vi.mock("./effects", async (original) => ({ ...await original<object>(), footDust: vi.fn() }));
+vi.mock("./effects", async (original) => ({ ...await original<object>(), footDust: vi.fn(), seizeEffect: vi.fn() }));
 Object.assign(globalThis, { window: { devicePixelRatio: 2 } });
 const { TiledWorldScene } = await import("./TiledWorldScene");
-const { footDust } = await import("./effects");
+const { footDust, seizeEffect } = await import("./effects");
 
 interface Internals {
   ready: boolean;
@@ -51,6 +52,7 @@ interface Internals {
   announcer: Announcer;
   post: PostLayer;
   hoverTip: HoverTip;
+  hud: MapHud;
   applyFocus(): void;
   ensureToken(figure: Figure): AgentToken;
   skinFor(id: string): string;
@@ -644,6 +646,41 @@ describe("NPC entity transfer timing", () => {
 });
 
 describe("shared pickup preparation", () => {
+  it("starts the character's caption and pickup effect after the approach finishes", async () => {
+    const { scene, internal } = setup();
+    vi.mocked(internal.entities.beginStep).mockRestore();
+    vi.spyOn(scene, "layoutFixtures").mockImplementation(() => {});
+    const result = vi.spyOn(internal.hud, "setActionChip").mockImplementation(() => {});
+    const caption = vi.spyOn(internal.hud, "playActionCaption").mockResolvedValue(undefined);
+    let finishPickup!: () => void;
+    const pickupEffect = new Promise<void>((resolve) => { finishPickup = resolve; });
+    vi.mocked(seizeEffect).mockReset().mockReturnValueOnce(pickupEffect);
+    let arrive!: () => void;
+    const preparation = vi.spyOn(scene, "preparePickup")
+      .mockImplementation(() => new Promise<void>((resolve) => { arrive = resolve; }));
+    await scene.renderStep(step({ at: 1, states: [who(MO, near)] }));
+    internal.entities.entitySlotOf.set("letter", { x: 320, y: 0, gx: 0, gy: 0 });
+    const playback = scene.renderStep(step({ at: 2, states: [who(MO, near)], actions: [did(MO, {
+      action_type: ActionType.physical, deed: Deed.seize,
+      action_description: "走到物品旁，把它捡起来。",
+      target: { acts_on: [{ kind: RefKind.item, id: "letter" }], claims: [], reaches: [] }, affected_entity_ids: ["letter"],
+    })] }));
+    await vi.waitFor(() => expect(preparation).toHaveBeenCalledOnce());
+    try {
+      expect(caption).not.toHaveBeenCalled();
+      expect(seizeEffect).not.toHaveBeenCalled();
+      arrive();
+      await vi.waitFor(() => expect(caption).toHaveBeenCalledOnce());
+      expect(seizeEffect).toHaveBeenCalledOnce();
+      expect(result).not.toHaveBeenCalled();
+    } finally {
+      arrive();
+      finishPickup();
+      await playback;
+    }
+    expect(result).toHaveBeenCalledOnce();
+  });
+
   it.each(["character", "npc"])("walks the %s beside the item before turning and posing", async (kind) => {
     const { scene, internal } = setup();
     const id = kind === "character" ? MO.id : WANG.npc_id;

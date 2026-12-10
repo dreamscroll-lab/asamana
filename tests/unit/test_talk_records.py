@@ -86,6 +86,9 @@ async def test_the_addressee_s_record_knows_who_came_to_talk() -> None:
     assert "赵六（女）来找我谈" in llm.user()
     # The purpose is the initiator's own; the addressee knows the talk by what was said.
     assert "问分工" not in llm.user()
+    system = llm.messages[-1][0].content
+    assert "「开口前我手上的东西」只说明我在谈话开始时持有什么" in system
+    assert "只以【东西的实际变化】为准" in system
 
 
 @pytest.mark.asyncio

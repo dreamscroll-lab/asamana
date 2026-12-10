@@ -1392,8 +1392,9 @@ export class TiledWorldScene
           continue;
         }
         const transfers = entityTransfersOf(act);
+        const groundPickup = transfers.some((t) => !t.from_owner_id && t.to_owner_id === act.agent_id);
         // Ground pickups pose only after the common transfer player has approached the item.
-        if (!transfers.some((t) => !t.from_owner_id && t.to_owner_id === act.agent_id)) {
+        if (!groundPickup) {
           this.faceSubject(tok, act);
           this.body.playDeed(tok, act, this.tokens);
         }
@@ -1416,9 +1417,14 @@ export class TiledWorldScene
           afterBeat(actIdx);
           continue;
         }
-        // Non-talk: transient effect, then the intent caption, then the persistent result chip.
+        // A pickup caption starts once the doer reaches the first item. Transfer completion
+        // also releases the caption if the transfer player skips the approach.
+        let pickupReady: (() => void) | undefined;
+        const captionReady = groundPickup && !cut
+          ? new Promise<void>((resolve) => { pickupReady = resolve; })
+          : Promise.resolve();
         const transferPlayback = act.action_type === ActionType.physical
-          ? this.entities.playEntityTransfers(transfers, () => this.renderGen === gen)
+          ? this.entities.playEntityTransfers(transfers, () => this.renderGen === gen, pickupReady).then(pickupReady)
           : Promise.resolve();
         if (act.action_type === ActionType.physical) physicalEffect(this, tok, act);
         // Covert: a shadow closes in around him (red if spotted) — about the doer, since COVERT has
@@ -1427,12 +1433,12 @@ export class TiledWorldScene
         // The closing beat gets no intent bubble (it was said when he set out; the chip carries it).
         // The wait stays: it covers the fire-and-forget effects above, which the next clearEphemeral
         // would otherwise wipe mid-swing.
-        if (act.phase === Phase.ongoing_complete || !act.caption) {
-          await this.delayP(1500);
-        } else {
-          await this.hud.playActionCaption(tok, act, chipOf(act.action_type) ?? "•", gen);
-        }
-        await transferPlayback;
+        const captionPlayback = captionReady.then(() => {
+          if (this.renderGen !== gen) return;
+          if (act.phase === Phase.ongoing_complete || !act.caption) return this.delayP(1500);
+          return this.hud.playActionCaption(tok, act, chipOf(act.action_type) ?? "•", gen);
+        });
+        await Promise.all([transferPlayback, captionPlayback]);
         if (this.renderGen !== gen) return false;
         // send_message fires after the caption: arcs to named recipients, else a local announcement.
         // Awaited, unlike other effects: nothing after it covers its flight, so the next
