@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-11
+
+### Added
+
+- The narrative editor can create and introduce new supporting characters while a world is running. Each world can introduce up to two by default. Set `engine.max_introduced_characters` to `0` to disable introductions.
+- A character can assign an NPC several tasks in a single step. For example, the NPC can travel to one place and scout, deliver an item, fetch an item, or relay a message in the specified order.
+
+### Changed
+
+- New worlds use a step length of **1–4 hours** to reduce the impact of overly long steps on narrative pacing. Further adjustments to this range should be based on actual test results. Confirmed worlds retain their original step length.
+- Other improvements and bug fixes.
+
+### Compatibility
+
+- **Saved worlds.** Any NPC assignments still in progress when an existing world was paused will be lost when the world resumes. Newly created worlds are unaffected. The scope is limited, and the impact on narrative quality is expected to be negligible.
+
 ## [0.2.1] - 2026-11-21
 
 ### Added
@@ -72,7 +88,8 @@ First public release.
 - One-command Docker Compose deployment with a guided first-run setup.
 - Two completed example worlds, imported on first start and available for browsing and replay without API keys.
 
-[Unreleased]: https://github.com/dreamscroll-lab/asamana/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/dreamscroll-lab/asamana/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/dreamscroll-lab/asamana/releases/tag/v0.2.2
 [0.2.1]: https://github.com/dreamscroll-lab/asamana/releases/tag/v0.2.1
 [0.2.0]: https://github.com/dreamscroll-lab/asamana/releases/tag/v0.2.0
 [0.1.0]: https://github.com/dreamscroll-lab/asamana/releases/tag/v0.1.0

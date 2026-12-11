@@ -1652,7 +1652,10 @@ async def test_the_gate_reads_the_plans_map_and_aims(container) -> None:
     assert _INJECTION_AIMS in gate[0].content and _INJECTION_AIMS in plan[0].content
     assert "宁可不注入,也不要为了填空硬塞一件进来" in gate[0].content
     assert "东西或地点本身不是介入的理由" in gate[0].content
-    assert "相关人物仍未能推进同一局面，才考虑引入配角" in gate[0].content
+    assert (
+        "只有【近况】有证据表明，近期注入事件之后，故事并没有实质性推进或者改变，才考虑引入配角"
+        in gate[0].content
+    )
     assert "仅有【已注入事件】的记录不足以作此判断" in gate[0].content
 
 

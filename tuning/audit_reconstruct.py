@@ -132,9 +132,9 @@ def _named_errand_tasks(extra: dict[str, Any], raw: Any) -> list[dict[str, Any]]
     for task in raw if isinstance(raw, list) else []:
         if isinstance(task, dict):
             named = {key: task.get(key) for key in ("type", "fetch_item_name", "message", "announce")}
-            for slot, menu, field in _errand_task_indices(task):
+            for slot, menu, field_name in _errand_task_indices(task):
                 if name := _menu_lookup(extra.get(menu), task.get(slot)):
-                    named[field] = name
+                    named[field_name] = name
             tasks.append(named)
     return tasks
 
