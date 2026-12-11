@@ -430,7 +430,7 @@ def _max_text_similarity(text: str, candidates: Iterable[str]) -> tuple[float, O
     return best_ratio, best_match
 
 
-def text_to_long_term_goal_entity(text: str) -> GoalEntity:
+def text_to_long_term_goal_entity(text: str, *, created_step: int = 0) -> GoalEntity:
     # related_need=None (wildcard): which need a goal serves is a subjective reading. Don't guess
     # by keyword here (Rule 7); a need tag, if ever wanted, should come from the authoring LLM.
     return GoalEntity(
@@ -438,7 +438,7 @@ def text_to_long_term_goal_entity(text: str) -> GoalEntity:
         text=text,
         goal_type="long_term",
         related_need=None,
-        created_step=0,
+        created_step=created_step,
     )
 
 

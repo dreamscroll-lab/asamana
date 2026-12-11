@@ -76,6 +76,7 @@ engine:
   decay_interval: 5
   narrative_editor_enabled: true
   max_injections_per_window: 3
+  max_introduced_characters: 2
   injection_quota_window: 20
   injection_check_interval: 5
   main_max_idle_steps: 2

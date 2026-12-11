@@ -21,7 +21,7 @@ from core.coerce import (
     coerce_float, coerce_int, coerce_mapping_list, coerce_optional_float, coerce_str,
     coerce_str_list,
 )
-from engine.clock import SECONDS_PER_HOUR, resolve_step_seconds
+from engine.clock import MAX_HOURS_PER_STEP, MIN_HOURS_PER_STEP, SECONDS_PER_HOUR, resolve_step_seconds
 
 from world.models import (
     AgentTier,
@@ -94,8 +94,8 @@ _THEME_PROMPT_SCHEMA = {
         "start_day": "<整数 1-30：开局日期>",
         "start_hour": "<整数 0-23：开局小时，与开局情境相称（如紧张夜戏取深夜、晨间集会取早时）>",
         "hours_per_step": (
-            "<整数 1-24：这个故事每推进一步跨过多少小时。判据见上方约束；由你据 core_tension 的"
-            "时间尺度定，不要照抄默认值>"
+            f"<整数 {MIN_HOURS_PER_STEP}-{MAX_HOURS_PER_STEP}：每一步跨过多少小时。"
+            "依据上方约束和 core_tension 的时间尺度选择，不要照抄默认值>"
         ),
     },
     "key_figures": [
@@ -554,15 +554,13 @@ class ThemeAnalyzer:
         # The criterion only says what to judge by, with no genre lookup table: given genre examples, the
         # model looks up by subject keywords instead of reading the time scale of the core_tension it just
         # wrote (Rule 7 + creative output leads with negative examples).
-        constraint_lines.append(
-            "- 每步时长（world_time_config.hours_per_step）：一步是故事推进的最小一块，整数 1-24 "
-            "小时。先想你上面写定的 core_tension 整个走完大约要多久——一夜、数日、还是一季；再把"
-            "这段时间切成一块块推进，一块就是这个值。切得太粗，一场耳语和一次远行会记成同样长短，"
-            "人物只剩下大动作可做；切得太细，故事在原地空耗、走不到头。三条禁忌：(a) 不要按题材/"
-            "年代查表（「古代所以慢」「现代所以快」都是错的判法，同一座城既能跑一夜之变也能跑十年"
-            "之衰）；(b) 不要习惯性取 1 或 24 两个极值，绝大多数故事落在中间；"
-            "(c) 这个值一经写定即冻结、贯穿整个故事，不是开局的临时值。"
-        )
+        constraint_lines.append(f"""\
+- 每步时长（world_time_config.hours_per_step）：一步是故事推进的最小一块，整数 {MIN_HOURS_PER_STEP}-{MAX_HOURS_PER_STEP} 小时。
+  先想 core_tension 整个走完大约要多久——一夜、数日、还是一季；再把这段时间切成一块块推进，一块就是这个值。
+  切得太粗，一场耳语和一次远行会记成同样长短，人物只剩下大动作可做；切得太细，故事在原地空耗、走不到头。
+  (a) 不要按题材或年代查表（同一座城既能跑一夜之变，也能跑十年之衰，可以根据实际的故事而定）。
+  (b) 不要习惯性取范围的两个极值，绝大多数故事落在中间。
+  (c) 世界确认后，这个值就是固定的叙事节奏，会贯穿整个故事。""")
         # Criteria for the npcs tier. The count constraint is per call (stays in user); what this tier's
         # people look like is constant and goes in the system prefix. Mostly negative examples: positive
         # ones get copied, and the main risk for this tier is a batch of interchangeable people (creative output → negative constraints first).

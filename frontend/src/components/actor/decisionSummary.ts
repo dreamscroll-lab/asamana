@@ -8,10 +8,11 @@
  */
 
 import { URGENCY_LABEL } from "../../lib/urgency";
-import type { ActionTarget, ActorBriefing, ActorDecisionSummary, ActorRecordedIntent, CharacterIdentity, TargetRef } from "../../types";
+import type { ActionTarget, ActorBriefing, ActorDecisionSummary, ErrandTaskRequest, ActorRecordedIntent, CharacterIdentity, TargetRef } from "../../types";
 import { OPERATION_LABEL } from "./shortcuts";
 
-export interface DecisionSummaryText { headline: string; details: string[] }
+export type DecisionSummaryDetail = string | { tasks: string[] };
+export interface DecisionSummaryText { headline: string; details: DecisionSummaryDetail[] }
 
 export function targetName(target: { kind: string; id: string }, b: ActorBriefing, self?: Pick<CharacterIdentity, "agent_id" | "name">): string {
   if (target.kind === "agent") return (self?.agent_id === target.id ? self.name || "自己" : b.people.find((p) => p.agent_id === target.id)?.name) ?? "某人";
@@ -20,7 +21,7 @@ export function targetName(target: { kind: string; id: string }, b: ActorBriefin
   return b.entities.find((p) => p.entity_id === target.id)?.name ?? "某物";
 }
 
-type Parameters = Record<string, string | boolean | string[]>;
+type Parameters = ActorDecisionSummary["parameters"];
 type Self = Pick<CharacterIdentity, "agent_id" | "name">;
 
 const PHYSICAL_OPERATIONS = new Set(["physical", "take", "use", "destroy"]);
@@ -53,11 +54,32 @@ function relationLines(operation: string, target: ActionTarget, p: Parameters, b
   return lines;
 }
 
-function parameterLines(p: Parameters, b: ActorBriefing, self?: Self): string[] {
-  const details: string[] = [];
+function taskLine(task: ErrandTaskRequest, b: ActorBriefing, self?: Self): string {
+  const person = "person_id" in task && task.person_id ? targetName({ kind: "agent", id: task.person_id }, b, self) : "";
+  switch (task.type) {
+    case "look": return person ? `查看${person}是否在场` : "查看现场";
+    case "fetch": return `取回${task.fetch_item_name}`;
+    case "deliver": {
+      const item = targetName({ kind: "item", id: task.item_id }, b, self);
+      return person ? `把${item}交给${person}` : `把${item}放在目的地`;
+    }
+    case "relay": return `${person ? `向${person}传话` : "当众传话"}：「${task.message}」`;
+  }
+}
+
+function parameterLines(p: Parameters, b: ActorBriefing, self?: Self): DecisionSummaryDetail[] {
+  const details: DecisionSummaryDetail[] = [];
   if (typeof p.destination_id === "string" && p.destination_id) details.push(`目的地：${targetName({ kind: "location", id: p.destination_id }, b, self)}`);
+  if (Array.isArray(p.tasks)) {
+    const tasks = p.tasks.filter((task): task is ErrandTaskRequest => typeof task === "object" && task !== null)
+      .map((task) => taskLine(task, b, self));
+    if (tasks.length) details.push({ tasks });
+  }
   if (typeof p.item_id === "string" && p.item_id) details.push(`携带物品：${targetName({ kind: "item", id: p.item_id }, b, self)}`);
-  if (typeof p.recipient_id === "string" && p.recipient_id) details.push(`接收：${targetName({ kind: "agent", id: p.recipient_id }, b, self)}`);
+  if (typeof p.recipient_id === "string" && p.recipient_id) {
+    const label = p.item_id ? "接收" : p.message ? "传话给" : "查看是否在场";
+    details.push(`${label}：${targetName({ kind: "agent", id: p.recipient_id }, b, self)}`);
+  }
   if (typeof p.anonymous === "boolean") details.push(`签名：${p.anonymous ? "匿名" : "实名"}`);
   if (p.announce) details.push("接收：在场所有人");
   if (typeof p.message === "string" && p.message) details.push(`内容：${p.message}`);
@@ -84,7 +106,7 @@ export function describeDecisionSummary(decisionSummary: Pick<ActorDecisionSumma
 /** What the actor submitted, before binding: the one thing picked on the map is its target. */
 export function describeIntent(intent: ActorRecordedIntent, briefing: ActorBriefing, self?: Self): DecisionSummaryText | null {
   if (!intent.operation) return null;
-  const parameters = Object.fromEntries(Object.entries(intent.parameters).filter((entry): entry is [string, string | boolean] => entry[1] !== null));
+  const parameters = Object.fromEntries(Object.entries(intent.parameters).filter((entry): entry is [string, string | boolean | ErrandTaskRequest[]] => entry[1] !== null));
   const picked = intent.target ? [`对象：${targetName(intent.target, briefing, self)}`] : [];
   return { headline: headline(intent.operation, intent.description || ""), details: [...picked, ...parameterLines(parameters, briefing, self)] };
 }
@@ -118,6 +140,10 @@ const REASON_TEXT: Record<string, string> = {
   physical_recipient_not_held: "你未持有要转交的物品。",
   errand_without_bearer: "请选择执行任务的人。",
   errand_without_destination: "请选择任务目的地。",
+  errand_fetch_item_unresolved: "无法根据目的地和物品名称确定要取回的物品。",
+  errand_tasks_invalid: "请填写有效的任务及其参数。",
+  errand_person_unresolved: "无法确定这项任务指定的角色。",
+  errand_item_conflict: "同一件物品不能重复指派。",
   errand_item_not_in_hand: "你未持有要运送的物品。",
   relation_not_listed: "当前关系列表中没有该角色。",
   goal_not_listed: "这个目标已结束或不在当前列表中，请刷新后再修改。",

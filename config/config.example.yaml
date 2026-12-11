@@ -236,6 +236,7 @@ engine:
   decay_interval: 5
   narrative_editor_enabled: true
   max_injections_per_window: 3     # injection density is a sliding-window quota: at most M in the last N steps
+  max_introduced_characters: 2     # lifetime quota per world; 0 disables character introductions
   injection_quota_window: 20
   injection_check_interval: 5
   # An idle agent (no pressure, no urgent need, no strong emotion) is pulled back into the

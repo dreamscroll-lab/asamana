@@ -12,11 +12,6 @@ export const MAX_WORLD_NAME_LEN = 40;
 // Most characters a world may have. Mirrors config.models.MAX_CAST_SIZE.
 export const MAX_CAST_SIZE = 15;
 
-// The step lengths a world may take, in whole hours. Mirrors engine.clock.MIN_HOURS_PER_STEP /
-// MAX_HOURS_PER_STEP.
-export const MIN_HOURS_PER_STEP = 1;
-export const MAX_HOURS_PER_STEP = 24;
-
 // The operation of an actor's decision summary that does nothing this step. Mirrors
 // core.interfaces.actor.IDLE_OPERATION.
 export const IDLE_OPERATION = "idle";

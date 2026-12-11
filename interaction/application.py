@@ -7,6 +7,7 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
@@ -38,10 +39,13 @@ from engine.narrative_editor import NarrativeEditorSettings
 from engine.executors import build_default_registry
 from engine.message_system import MessageSystem
 from engine.run_control import RunController, RunState, StepWithdrawn
+from engine.assembly import build_runtime
 from engine.runtime import NarrativeRuntime, RuntimeStepResult
 from engine.scheduler import AgentScheduler
 from engine.world_pressure import WorldPressureEvaluator
 from world import ActorCasting, World, WorldBuilder, WorldCatalog
+from world.agent_admission import AgentAdmission
+from world.character_introduction import CharacterGenerator
 from world.initializer import WorldInitializer
 from world.setup import MapPlaces, SetupRejected, WorldSetup
 from world.stored_config import StoredWorldConfig
@@ -618,7 +622,7 @@ class NarrativeApplication:
 
         self._refuse_while_mutating(world_id)
         session = self.get_session(world_id)
-        return await session.runtime.run(session.world.agent_list(), total_steps=steps)
+        return await session.runtime.run(total_steps=steps)
 
     # ------------------------------------------------------------------
     # Background run control (API-facing): run / pause / resume / stop.
@@ -704,7 +708,6 @@ class NarrativeApplication:
         completed = False
         try:
             await session.runtime.run(
-                session.world.agent_list(),
                 total_steps=steps,
                 controller=controller,
             )
@@ -1035,7 +1038,10 @@ class NarrativeApplication:
         # the middle of go on from where its snapshot left them.
         for execution in world.active_executions:
             executor_registry.add_active(execution)
-        runtime = NarrativeRuntime(
+        generator = CharacterGenerator(self._container.llm_router)
+        agent_limit = self._config.engine.max_introduced_characters
+        admission = AgentAdmission(world, self._container, limit=agent_limit)
+        runtime = build_runtime(
             world_id=world.world_id,
             clock=clock,
             scheduler=AgentScheduler(
@@ -1045,6 +1051,10 @@ class NarrativeApplication:
             ),
             environment=world.environment,
             message_system=message_system,
+            agents=world.agents,
+            generate_character=generator.generate,
+            add_agent=admission.add_agent,
+            remaining_agent_slots=partial(world.remaining_agent_slots, agent_limit),
             narrative_editor_settings=NarrativeEditorSettings(
                 narrative_theme=world.setup.lore.narrative_theme,
                 enabled=self._config.engine.narrative_editor_enabled,

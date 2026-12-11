@@ -20,8 +20,8 @@ describe("shortcut form requirements", () => {
     expect(missingParameters(capability("errand", []), {}, "")).toBe(false);
   });
   it("accepts false as a supplied boolean value", () => {
-    expect(missingParameters(capability("errand", ["announce"]), { announce: false }, "")).toBe(false);
-    expect(missingParameters(capability("errand", ["announce"]), { announce: true }, "")).toBe(false);
+    expect(missingParameters(capability("broadcast", ["anonymous"]), { anonymous: false }, "")).toBe(false);
+    expect(missingParameters(capability("broadcast", ["anonymous"]), { anonymous: true }, "")).toBe(false);
   });
   it("requires a concrete description for the custom physical operation", () => {
     expect(missingParameters(capability("physical", ["description"]), {}, " ")).toBe(true);

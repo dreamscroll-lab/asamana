@@ -15,6 +15,7 @@ from config.models import MAX_CAST_SIZE
 from core.prompts import canonical_relation_label
 from agent.personality import EmotionState, EmotionType
 from core.interfaces.place import SubPlace
+from engine.clock import STEP_SECONDS_RANGE
 from world.setup import (
     OPENING_TIME_FIELDS, CharacterRevision, EntityRevision, MapPlaces, NpcRevision, SetupHistoricalEvent,
     SetupRejected, SetupRelation, WorldSetup,
@@ -47,6 +48,7 @@ _CHARACTER_FIELDS = frozenset({
 def setup_view(setup: WorldSetup) -> SetupView:
     return SetupView(
         seconds_per_step=setup.lore.seconds_per_step,
+        step_seconds_range=STEP_SECONDS_RANGE,
         narrative_theme=setup.lore.narrative_theme,
         # Every setup passed WorldSetup.validate, so each field is there.
         opening_time={key: setup.lore.world_time_config[key] for key in OPENING_TIME_FIELDS},

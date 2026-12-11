@@ -51,13 +51,15 @@ def _setup(
     trace_sink=None,
 ):
     """The actor plays HERO. OTHER, an AI character, is elsewhere unless placed beside him."""
-    runtime, environment, message_system = _build_runtime(container, world_id=world_id, trace_sink=trace_sink)
-    environment.place_agent(agent_id=HERO, location_id="palace")
-    environment.place_agent(agent_id=OTHER, location_id=other_at)
     agents = [
         _build_agent(container, world_id=world_id, agent_id=HERO, name="Li Shimin", is_main_character=True),
         _build_agent(container, world_id=world_id, agent_id=OTHER, name="Li Jiancheng", is_main_character=False),
     ]
+    runtime, environment, message_system = _build_runtime(
+        container, world_id=world_id, trace_sink=trace_sink, agents={agent.agent_id: agent for agent in agents},
+    )
+    environment.place_agent(agent_id=HERO, location_id="palace")
+    environment.place_agent(agent_id=OTHER, location_id=other_at)
     runtime.cast_actor(agents[0], pace=pace)
     _set_work_decision(container)
     return runtime, message_system, agents
@@ -93,7 +95,7 @@ async def _next_turn(runtime, step_task: "asyncio.Task") -> ActorTurn:
 
 async def _step_answering(runtime, agents, *answers: "ActorDecision | ActorPublicAnswer"):
     """Run one step, answering each turn it opens in order."""
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turns = []
     for answer in answers:
         turns.append(await _next_turn(runtime, task))
@@ -265,9 +267,9 @@ async def test_a_place_broadcast_stays_in_view_after_the_character_leaves(contai
     """Heard where it stood as the step began, kept by audience after it walks off in that step;
     the end-of-step place would lose it."""
     world_id = "world-actor-broadcast-left"
-    runtime, environment, _ms = _build_runtime(container, world_id=world_id)
-    environment.place_agent(agent_id=HERO, location_id="donggong")
     hero = _build_agent(container, world_id=world_id, agent_id=HERO, name="Li Shimin", is_main_character=True)
+    runtime, environment, _ms = _build_runtime(container, world_id=world_id, agents={HERO: hero})
+    environment.place_agent(agent_id=HERO, location_id="donggong")
     runtime.cast_actor(hero, pace=ActorPace.EVERY_STEP)
     _set_work_decision(container)
     runtime._broadcast_channel.publish(Broadcast(  # noqa: SLF001
@@ -367,7 +369,7 @@ async def test_a_busy_character_with_nothing_happening_is_left_alone(container) 
 @pytest.mark.asyncio
 async def test_withdrawing_a_decision_turn_ends_the_step(container) -> None:
     runtime, _ms, agents = _setup(container, "world-actor-abandon")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
 
     runtime.actor.abandon()
@@ -383,7 +385,7 @@ async def test_withdrawing_an_interrupt_turn_ends_the_step(container) -> None:
     runtime, message_system, agents = _setup(container, world_id)
     await _step_answering(runtime, agents, ActorDecision(action=_work(steps=6)))
     await _publish_to_hero(message_system, world_id, step=1, text="殿下，速来")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     assert (await _next_turn(runtime, task)).kind is TurnKind.INTERRUPT
 
     runtime.actor.abandon()
@@ -412,7 +414,7 @@ async def test_being_acted_upon_reaches_the_actor_with_the_next_step(container) 
     (landed,) = await _thread(container, runtime, world_id, "perceived")
     assert landed["acted_upon"] == ["李建成一把将我推开"]
     # Once: the step after has nothing new, so nobody is asked.
-    await asyncio.wait_for(runtime.run_step(agents), timeout=10)
+    await asyncio.wait_for(runtime.run_step(), timeout=10)
     assert runtime.actor.pending_turn is None
 
 
@@ -456,18 +458,20 @@ async def test_a_letter_is_recorded_where_its_reader_stood(container) -> None:
     """The step record places a delivered letter where its reader perceived from that step, so a
     view of the step needs no second account of who perceived what."""
     world_id = "world-perceptions"
-    runtime, environment, message_system = _build_runtime(container, world_id=world_id)
-    environment.place_agent(agent_id=HERO, location_id="palace")
-    environment.place_agent(agent_id=OTHER, location_id="palace")
     agents = [
         _build_agent(container, world_id=world_id, agent_id=HERO, name="Li Shimin", is_main_character=True),
         _build_agent(container, world_id=world_id, agent_id=OTHER, name="Li Jiancheng", is_main_character=False),
     ]
+    runtime, environment, message_system = _build_runtime(
+        container, world_id=world_id, agents={agent.agent_id: agent for agent in agents},
+    )
+    environment.place_agent(agent_id=HERO, location_id="palace")
+    environment.place_agent(agent_id=OTHER, location_id="palace")
     _set_work_decision(container)
-    await runtime.run_step(agents)
+    await runtime.run_step()
     await _publish_to_hero(message_system, world_id, step=1, text="速来")
 
-    await runtime.run_step(agents)
+    await runtime.run_step()
 
     (letter,) = (await container.snapshot.load(world_id, 2)).events_of("message")
     assert letter["message_id"] == "msg-1"
@@ -540,7 +544,7 @@ async def test_the_actor_performs_one_character(container) -> None:
 @pytest.mark.parametrize("decision", [ActorDecision(idle=True), ActorDecision(action=_work())])
 async def test_public_answer_boundary_resolves_idle_and_refuses_internal_decisions(container, decision: ActorDecision) -> None:
     runtime, _ms, agents = _setup(container, "world-actor-public-answer")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     with pytest.raises(ValueError, match="Expected a public actor answer"):
         runtime.answer_actor(decision)
@@ -566,7 +570,7 @@ async def test_a_decision_turn_is_briefed_on_whom_it_can_name(container) -> None
 @pytest.mark.asyncio
 async def test_an_action_the_character_cannot_take_is_refused_and_the_turn_stays_open(container) -> None:
     runtime, _ms, agents = _setup(container, "world-actor-refused")   # OTHER is in the garden
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
 
     with pytest.raises(ActorAnswerRejected):
@@ -592,7 +596,7 @@ async def test_words_are_read_only_while_a_decision_turn_waits(container) -> Non
     with pytest.raises(ValueError):
         await _say(runtime, "抄奏章")
 
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     said = await _say(runtime, "抄奏章")
     assert said.status == "needs_confirmation" and said.reason is None
@@ -611,7 +615,7 @@ async def test_words_with_no_decision_summary_say_why(container) -> None:
     runtime, _ms, agents = _setup(container, "world-actor-read-refused")   # OTHER is in the garden
     _read_as(container, decision="act", selected_index=_TALK_INDEX, action_description="找大哥说话",
              person_indices=[1])
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     assert turn.briefing.people == ()   # nobody within reach to name
 
@@ -633,7 +637,7 @@ async def test_the_thread_records_the_exchange_and_the_act_in_order(container) -
     runtime, _ms, agents = _setup(container, world_id)
     _read_as(container, decision="act", selected_index=_WORK_INDEX, action_description="亲自誊抄奏章")
 
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
     said = await _say(runtime, "抄奏章")
     runtime.answer_actor(ActorConfirmation(said.decision_summary.decision_summary_id))
@@ -662,7 +666,7 @@ async def test_an_interrupt_turn_takes_no_words(container) -> None:
     await _step_answering(runtime, agents, ActorDecision(action=_work(steps=6)))
     await _publish_to_hero(message_system, world_id, step=1, text="殿下，速来")
 
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     interrupt = await _next_turn(runtime, task)
     with pytest.raises(ValueError):
         await _say(runtime, "去找大哥当面说")
@@ -882,7 +886,7 @@ async def test_amendments_during_an_invitation_wait_for_the_next_step(container)
     _other_talks_to_hero(agents[1])
     hero = agents[0]
 
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
     await _answer_decision(runtime, agents[0], ActorDecision(action=_work()))
     for _ in range(2000):
@@ -944,7 +948,7 @@ async def test_a_conversation_with_the_performed_character_is_spoken_in_the_step
 @pytest.mark.asyncio
 async def test_a_turn_too_long_is_refused_and_the_turn_stays_open(container) -> None:
     runtime, _ms, agents = _setup(container, "world-actor-talk-long", other_at="palace")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
     await _answer_decision(runtime, agents[0], _talk_to_other())
     for _ in range(2000):
@@ -969,7 +973,7 @@ async def test_amendments_during_a_conversation_wait_for_the_next_step(container
     from core.interfaces.actor import ActorAmendments
 
     runtime, _ms, agents = _setup(container, "world-actor-talk-amend", other_at="palace")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     await _next_turn(runtime, task)
     await _answer_decision(runtime, agents[0], _talk_to_other())
     for _ in range(2000):

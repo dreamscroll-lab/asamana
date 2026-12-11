@@ -1,7 +1,7 @@
 """NarrativeEditor narrative event injection dry-run
 
-kind=gate → _passes_llm_check (pacing gate: should an event be injected now; reason-first JSON)
-kind=plan → _generate_injection_plan (event generation: entity spawn/alter/destroy + broadcast/message channels + content)
+kind=gate → _decide_injection (pacing gate: should an event be injected now; reason-first JSON)
+kind=plan → _generate_injection_plan (event generation: world changes, broadcasts and messages)
 Each is one NARRATIVE_EDITOR LLM call, captured by the traced router. The briefing
 (_build_narrative_summary) is driven by seeded InMemory snapshots that follow the narrative;
 the narrative theme comes from the restored world's setup. Zero
@@ -175,6 +175,14 @@ def _injection_plan_view(plan, directory) -> dict[str, Any] | None:
         "content": plan.alter.new_content,
         "observation": plan.alter.observation,
     }
+    change = plan.alter_agent
+    if change is not None:
+        view["alter_agent"] = {
+            "person_name": directory.agent_name(change.body_id),
+            "condition": change.description or None,
+            "confined": change.confined,
+            "observation": change.observation,
+        }
     view["destroy"] = None if plan.destroy is None else {
         "entity_name": directory.entity_name(plan.destroy.entity_id),
         "observation": plan.destroy.observation,
@@ -257,11 +265,15 @@ async def run_narrative_editor(
         world.environment.body_locations(npc.npc_id for npc in world.environment.all_npcs()), menu)
 
     error = None
-    inject = None
+    decision = None
     plan_view = None
     try:
         if kind == "gate":
-            inject = await narrative_editor._passes_llm_check(world_time, brief, menu)  # noqa: SLF001
+            remaining = world.remaining_agent_slots(config.engine.max_introduced_characters)
+            gate = await narrative_editor._decide_injection(  # noqa: SLF001
+                world_time, brief, menu, remaining if menu.places else 0,
+            )
+            decision = gate.decision.value
         else:
             plan = await narrative_editor._generate_injection_plan(  # noqa: SLF001
                 current_step=current_step, world_time=world_time,
@@ -280,7 +292,7 @@ async def run_narrative_editor(
     outputs = {
         "kind": kind,
         "brief": brief,
-        "inject": inject,
+        "decision": decision,
         "plan": plan_view,
         "candidate_agents": candidate_agents,
         "candidate_locations": candidate_location_names,

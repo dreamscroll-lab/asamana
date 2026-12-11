@@ -1,15 +1,13 @@
 """Sparse narrative injections: the automatic LLM narrative editor.
 
 Design charter:
-- Only pacing + channel adaptation. Never mutates agent state; agents react to the perception
-  signals on their own.
-- No injection type enums: the LLM declares the channels (broadcast / message / object changes)
+- The editor can introduce a permanent background agent. The world owns its admission;
+  every character decides what to do through ordinary cognition.
+- For ordinary events the LLM declares the channels (broadcast / message / object changes / condition changes)
   in its plan, possibly several at once.
-- Object changes go through ``WorldMutationChannel`` as ``Author.SYSTEM``, which only allows
-  putting a new entity down or changing / destroying an unheld entity on the ground. People and
-  what they hold are the human director's only (``engine/director.py``): an automatic LLM
-  must not overturn results an agent has a causal claim to. The permission exists so the world
-  follows what the editor's broadcasts say appeared or vanished.
+- Character introductions and object changes go through ``WorldMutationChannel`` as
+  ``Author.SYSTEM``. Vitality, relocation and changes to held items belong to the human director
+  (``engine/director.py``): the automated editor must respect agents' causal claims.
 - Delivery goes through the ``InjectionDispatcher`` shared with the director
   (``engine/injection.py``); a new communication pattern needs its own channel module first.
 - One rule path besides the LLM gate: cold places (``_MAX_COLD_HEAT``) skip the gate and the
@@ -24,16 +22,20 @@ from __future__ import annotations
 import asyncio
 import random
 from collections import Counter, deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Sequence
 
 from agent.personality import SECRET_LABEL
 from core.context import note_active_call_adoption
+from core.interfaces.condition import BodyCondition
 from core.interfaces.directory import WorldDirectory
 from core.interfaces.entity import content_is_public
-from core.interfaces.llm import IndexedRef, LLMMessage, LLMRouter, LLMScene, coerce_bool, extract_json, output_budget
+from core.interfaces.llm import IndexedRef, LLMMessage, LLMRouter, LLMScene, extract_json, output_budget
 from core.interfaces.phenomenon import Phenomenon
 from core.interfaces.severity import Severity
+from agent.definition import AgentDefinition
 from core.interfaces.snapshot import SnapshotProvider, WorldSnapshot
 from core.prompts import (
     ABSOLUTE_TIME_RULE,
@@ -65,7 +67,7 @@ from engine.injection import (
     parse_message_spec,
 )
 from engine.world_mutation import (
-    EntityMutation, Mutation, SpawnMutation, parse_entity_mutation, parse_spawn,
+    AddAgentMutation, ConditionMutation, EntityMutation, Mutation, SpawnMutation, parse_entity_mutation, parse_spawn,
 )
 
 if TYPE_CHECKING:
@@ -102,7 +104,7 @@ _INJECTION_AIMS = """\
 # Read by the gate and the plan alike, beside the briefing block it explains.
 _INVENTORY_LEGEND = (
     "简报【角色】列出这个世界的全部人物;地点和地上的东西两份名单,加上简报【此外还有的】,"
-    "就是这个世界全部的地方和专门设下的东西。此外再没有别的人、地方和东西;寻常物件(桌椅、门窗之类)不在此列。"
+    "就是这个世界全部的地方和专门设下的东西。此外再没有别的人、地方和东西;寻常物件(桌椅、门窗之类)，通用基础设施（如电力、网络、交通等）不在此列。"
 )
 
 # Unoccupied places the plan menu may list on top of the occupied ones. A few elsewhere are
@@ -138,12 +140,82 @@ class _InjectionPlan:
     spawn: SpawnMutation | None = None
     alter: EntityMutation | None = None
     destroy: EntityMutation | None = None
+    alter_agent: ConditionMutation | None = None
+    add_agent: AddAgentMutation | None = None
     # The cold places this plan guides characters to; empty on the gate's path.
     guided_place_ids: tuple[str, ...] = ()
 
     @property
     def mutations(self) -> list[Mutation]:
-        return [m for m in (self.spawn, self.alter, self.destroy) if m is not None]
+        return [m for m in (self.alter_agent, self.spawn, self.alter, self.destroy, self.add_agent) if m is not None]
+
+
+def _parse_agent_state(
+    raw: Any,
+    people: IndexedRef,
+    conditions: Mapping[str, BodyCondition | None],
+    locations: Mapping[str, str],
+) -> ConditionMutation | None:
+    if not isinstance(raw, dict):
+        logger.warning("alter_agent_rejected", extra={"reason": "invalid_payload"})
+        return None
+    if "condition" not in raw and "confined" not in raw:
+        logger.warning("alter_agent_rejected", extra={"reason": "missing_state_fields"})
+        return None
+    person = raw.get("person")
+    targets = [] if isinstance(person, float) else people.resolve([person])
+    if not targets:
+        logger.warning("alter_agent_rejected", extra={"reason": "invalid_person_index"})
+        return None
+    body_id = targets[0]
+    expected = conditions.get(body_id)
+    if expected is None:
+        logger.warning("alter_agent_rejected", extra={"reason": "no_existing_condition", "target_id": body_id})
+        return None
+    observation = raw.get("observation")
+    if not isinstance(observation, str) or not observation.strip():
+        logger.warning("alter_agent_rejected", extra={"reason": "invalid_observation", "target_id": body_id})
+        return None
+    description = raw.get("condition", expected.description)
+    confined = raw.get("confined", expected.confined if description is not None else False)
+    if not isinstance(confined, bool):
+        logger.warning("alter_agent_rejected", extra={"reason": "invalid_confined", "target_id": body_id})
+        return None
+
+    if description is None:
+        if confined:
+            logger.warning("alter_agent_rejected", extra={"reason": "clear_while_confined", "target_id": body_id})
+            return None
+        description = ""
+    elif not isinstance(description, str) or not description.strip():
+        logger.warning("alter_agent_rejected", extra={"reason": "invalid_condition", "target_id": body_id})
+        return None
+    elif "condition" in raw:
+        description = description.strip()
+    if description == expected.description and confined == expected.confined:
+        logger.warning("alter_agent_rejected", extra={"reason": "unchanged_condition", "target_id": body_id})
+        return None
+
+    return ConditionMutation(
+        body_id=body_id, description=description, confined=confined, observation=observation.strip(),
+        expected_condition=expected, expected_location_id=locations.get(body_id),
+    )
+
+
+GenerateCharacter = Callable[[str, str, str, list[tuple[str, str]]], Awaitable[AgentDefinition | None]]
+
+
+class InjectionDecision(StrEnum):
+    NONE = "none"
+    EVENT = "event"
+    INTRODUCE_CHARACTER = "introduce_character"
+
+
+@dataclass(frozen=True)
+class _GateDecision:
+    decision: InjectionDecision
+    name: str = ""
+    premise: str = ""
 
 
 @dataclass(frozen=True)
@@ -252,9 +324,7 @@ def _menu_places(
 
 
 class NarrativeEditor:
-    """Narrative pacing controller + channel adapter (see the module docstring's charter):
-    a rule gate + LLM gate decide whether to inject, the LLM writes the plan, and the shared
-    dispatcher delivers it."""
+    """Select an intervention, prepare it off-step and land it before perception."""
 
     def __init__(
         self,
@@ -264,12 +334,16 @@ class NarrativeEditor:
         dispatcher: InjectionDispatcher,
         directory: WorldDirectory,
         settings: NarrativeEditorSettings,
+        generate_character: GenerateCharacter | None = None,
+        remaining_agent_slots: Callable[[], int] | None = None,
     ) -> None:
         self.llm_router = llm_router
         self.snapshot_provider = snapshot_provider
         self._dispatcher = dispatcher
         self.directory = directory
         self.settings = settings
+        self._generate_character = generate_character
+        self._remaining_agent_slots = remaining_agent_slots
         self._ledger = InjectionLedger(Author.SYSTEM)
         # At most one background generation at a time: bounds cost and prevents quota races
         # (the ledger is written only at commit).
@@ -437,7 +511,7 @@ class NarrativeEditor:
         npc_locations: Mapping[str, str],
         *,
         guide: _Guide | None,
-    ) -> "_InjectionPlan | None":
+    ) -> _InjectionPlan | None:
         """Gate + generation, returning a plan or None. No side effects: committing lives in
         _commit_plan, keeping background execution apart from deterministic consumption.
         A ``guide`` skips the gate: the heat rule has already decided this beat happens."""
@@ -449,8 +523,28 @@ class NarrativeEditor:
             world_id, current_step, all_agents, agent_locations, space, entities, npc_locations,
             menu,
         )
-        if guide is None and not await self._passes_llm_check(world_time, narrative_summary, menu):
-            return None
+        if guide is None:
+            generate_character = self._generate_character
+            remaining = (
+                self._remaining_agent_slots()
+                if generate_character is not None and self._remaining_agent_slots is not None and menu.places else 0
+            )
+            gate = await self._decide_injection(world_time, narrative_summary, menu, remaining)
+            if gate.decision is InjectionDecision.NONE:
+                return None
+            if gate.decision is InjectionDecision.INTRODUCE_CHARACTER:
+                assert generate_character is not None
+                definition = await generate_character(
+                    gate.name, gate.premise, narrative_summary,
+                    [(place.place_id, row) for place, row in zip(menu.places, menu.place_rows)],
+                )
+                if definition is None:
+                    return None
+                name = definition.soul.name
+                return _InjectionPlan(
+                    narrative_desc=f"{name}登场了。", is_positive=None, broadcast=None, message=None,
+                    add_agent=AddAgentMutation(observation=f"{name}出现了。", definition=definition),
+                )
         return await self._generate_injection_plan(
             current_step=current_step,
             world_time=world_time,
@@ -463,7 +557,7 @@ class NarrativeEditor:
 
     async def _commit_plan(
         self,
-        plan: "_InjectionPlan",
+        plan: _InjectionPlan,
         current_step: int,
         all_agents: Mapping[str, "Agent"],
     ) -> CommittedInjection | None:
@@ -499,19 +593,20 @@ class NarrativeEditor:
         except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001 — shutdown cleanup swallows everything
             logger.debug("injection_generation_discarded_on_close", extra={"error": str(exc)})
 
-    async def _passes_llm_check(
+    async def _decide_injection(
         self,
         world_time: WorldTime,
         narrative_summary: str,
         menu: _Menu,
-    ) -> bool:
+        remaining: int,
+    ) -> _GateDecision:
         """Pacing gate: should the world make something happen on its own right now?
 
         Any gate failure means "don't inject": better to miss a beat than force in an unfounded
         injection.
         """
         system = f"""\
-【角色】你是开放世界叙事的节奏编辑,从第三方视角观察故事走向,判断此刻世界该不该发生一件带来重大改变的事。
+【角色】你是开放世界叙事的节奏编辑,从第三方视角观察故事走向,判断此刻是否需要介入，以及怎样介入才会让故事发生重大的变化。
 
 【输入说明】
 - {_RELATIONS_LEGEND}
@@ -519,19 +614,36 @@ class NarrativeEditor:
 - 「各地点」是此刻有人的地方和别处的几个地方,「地上的东西」是不在任何人手里、放在这些地方的东西。
 
 【任务】
-判断此刻是否需要给这个世界注入一件带来重大改变的事。它应当带来下面这类改变:
-{_INJECTION_AIMS}
-若故事正自然推进、人物已在自行把事情往前推,则不必干预;宁可不注入,也不要为了填空硬塞一件进来。
-对此刻的世界不痛不痒的事,就不要注入。
-人都围在一两处打转、别处却放着没人碰过的东西时,这些东西可能就是能借力的地方;但它们只帮你看清有没有
-可借力之处,不是注入的理由本身。
+根据此刻世界中的事实，在可选决定中选择一项：
+- {InjectionDecision.NONE}：不介入，什么都不做，让已有角色自行行动。
+- {InjectionDecision.EVENT}：注入一次事件，让故事发生重大的变化。
+- {InjectionDecision.INTRODUCE_CHARACTER}：让一名能自主决定和行动的配角登场，之后会自行行动并持续生活在世界里。
 
-【输出】严格输出 JSON,reason 在前、inject 在后,不要任何多余内容:
-{{"reason": "当前节奏处于什么状态、为何需要/不需要,不超过 40 字", "inject": true 或 false}}
+以下是值得干预的典型契机：
+{_INJECTION_AIMS}
+
+【约束】
+- 若故事正自然推进、人物已在自行把事情往前推,则不必干预;宁可不注入,也不要为了填空硬塞一件进来。
+- 对此刻的世界不痛不痒的事,就不要注入。
+- 人都围在一两处打转、别处却放着没人碰过的东西时,这些东西可能就是能产生重大变化，这个要结合上下文定，东西或地点本身不是介入的理由。
+- 人物已有的身体处境与当前实情矛盾时，可通过事件修正或解除。
+- 近况中未经证实的说法不能视为既定事实。
+- 一次事件足以改变处境时，优先考虑事件。
+- 只有【近况】有证据表明，近期注入事件之后，故事并没有实质性推进或者改变，才考虑引入配角。仅有【已注入事件】的记录不足以作此判断。
+- 判断配角登场时，人物名单描述的是当前已有的人物，配角不能和已经有的人物重复。
+- 配角登场须与已有事实相容。说明为什么需要一个新的能自主行动的人、为什么需要一个在未来会持续生活在这个世界的新人，这个新人的出现能给这个世界带来什么重大的变化。
+- 先核对已有姓名、称谓与生死。禁止重复创建同一人、复活死者，或只为完成一次传话、提供一次答复而创建配角。
+
+【输出】
+严格输出 JSON。先写 reason（≤40 字）说明具体依据，再写 decision（本次可选决定中的一项）。
+仅 {InjectionDecision.INTRODUCE_CHARACTER} 另写 name（姓名，≤20 字，已明确姓名时沿用）和 premise（≤100 字，简述已有身份事实、此刻登场的缘由和眼前一事过去后仍成立的独立诉求）。
 """
+        allowed = tuple(InjectionDecision) if remaining > 0 else (InjectionDecision.NONE, InjectionDecision.EVENT)
+        options = "、".join(allowed)
         user = f"""\
 【输入】
 当前世界时间:{world_time.time_label}
+可选决定:{options}；本世界还可引入 {remaining} 名配角。
 
 各地点:
 {_bulleted(menu.place_rows)}
@@ -541,7 +653,7 @@ class NarrativeEditor:
 
 {narrative_summary}
 
-依上面说定的 JSON 格式判断（reason 在前、inject 在后），只输出 JSON、不写任何多余内容。"""
+依上面说定的字段，只输出 JSON。"""
         try:
             response = await self.llm_router.complete(
                 LLMScene.NARRATIVE_EDITOR,
@@ -549,28 +661,31 @@ class NarrativeEditor:
                     LLMMessage(role="system", content=system),
                     LLMMessage(role="user", content=user),
                 ],
-                # reason ≤40 chars (60) + inject (3) + 2-field structure (10); ~73 tok.
-                # Holds only while the prompt caps reason: truncation makes the gate silently say no.
-                max_tokens=output_budget(73),
+                # reason ≤40 + name ≤20 + premise ≤100 chars (240 tokens), enum + four keys (~25).
+                max_tokens=output_budget(265),
                 temperature=0.3,
-            json_mode=True,
+                json_mode=True,
             )
             data = extract_json(response.content)
         except Exception as exc:
             note_active_call_adoption(False, "unusable_payload")
             logger.warning("narrative_editor_gate_failed", extra={"error": str(exc)})
-            return False
-        inject = coerce_bool(data.get("inject"), False)
-        if "inject" not in data:
-            note_active_call_adoption(False, "missing_inject")
-        logger.debug(
-            "narrative_editor_gate",
-            extra={
-                "inject": inject,
-                "reason": str(data.get("reason") or "")[:120],
-            },
-        )
-        return inject
+            return _GateDecision(InjectionDecision.NONE)
+        try:
+            decision = InjectionDecision(data.get("decision"))
+        except ValueError:
+            note_active_call_adoption(False, "invalid_decision")
+            return _GateDecision(InjectionDecision.NONE)
+        if decision not in allowed:
+            note_active_call_adoption(False, "unavailable_decision")
+            return _GateDecision(InjectionDecision.NONE)
+        if decision is InjectionDecision.INTRODUCE_CHARACTER:
+            name, premise = data.get("name"), data.get("premise")
+            if isinstance(name, str) and name.strip() and isinstance(premise, str) and premise.strip():
+                return _GateDecision(decision, name.strip(), premise.strip())
+            note_active_call_adoption(False, "missing_character_premise")
+            return _GateDecision(InjectionDecision.NONE)
+        return _GateDecision(decision)
 
     async def _build_narrative_summary(
         self,
@@ -672,7 +787,7 @@ class NarrativeEditor:
         if main_lines:
             parts.append("主角:\n" + "\n".join(main_lines))
         if background:
-            parts.append(f"背景角色:{'、'.join(background)}")
+            parts.append(f"配角:{'、'.join(background)}")
         if others:
             parts.append(f"其他人:{'、'.join(others)}")
         if not parts:
@@ -813,8 +928,8 @@ class NarrativeEditor:
         guide: _Guide | None,
     ) -> _InjectionPlan | None:
         """The LLM generates an injection and declares its channels (spawn / alter / destroy /
-        broadcast / message). With a ``guide`` the beat only tells characters what is at those
-        places: spawn / alter / destroy don't apply and are ignored, and a plan no character
+        alter_agent / broadcast / message). With a ``guide`` the beat only tells characters what is at those
+        places: condition and object changes are ignored, and a plan no character
         perceives is dropped.
 
         The editor sees beyond where people stand: the menu is every occupied place plus some
@@ -828,6 +943,7 @@ class NarrativeEditor:
             return None
 
         agent_id_list = list(living.keys())
+        conditions = {aid: a.personality.state.condition for aid, a in living.items()}
         # The briefing's 【角色】 names the same people; this is the index list recipients
         # select from, so it keeps the roster form (CLAUDE.md "Referring to people").
         agent_lines = "\n".join(
@@ -849,9 +965,8 @@ class NarrativeEditor:
 - {_INVENTORY_LEGEND}
 
 【硬约束】(必守)
-1. 你能直接改变的只有地上的东西:在某个地点放下一件新东西,或改变 / 毁掉「地上的东西」
-   名单里的一件。人的生死、伤病、去向,以及任何人手里的东西,你一概不能动 —— 想表达
-   「某人死亡/受伤」只能描述他人感知到此事,其在机制上仍存在。
+1. 可改变地上的东西，也可根据现场和近况修正或解除可选人物已有的身体处境。以可选人物名单里的当前处境为准。
+   修正须有事实依据，不替人物决定行动。不得给原本无处境的人强加处境，也不得改变生命值、去向或持有物。
 2. 事件必须从下方简报的前提、人物、关系、近况里生长出来,不要凭空降下与本世界无关的桥段。
 3. 你改变的是人物的**处境**,不是故事的**结局**——不要用事件直接了结张力或替人物做决定。
 4. 引用一律用序号:recipients 用人物序号,location_scope 与 spawn.location 用地点序号,
@@ -865,6 +980,7 @@ class NarrativeEditor:
 {ABSOLUTE_TIME_RULE}
 
 【任务】设计最能推动当前叙事的一件事,选用下面的通道(至少一个,可组合):
+- alter_agent:修改一名可选人物的状态。对已有身体处境，condition 和 confined 可单独或同时修改。省略的字段保留原值；清空处境同时解除行动限制。只有观察到的事实能支持这项变化时才用。
 - spawn:在某个地点放下一件世界里原本没有的东西。它会真实存在于那里,在场的人看得见。
 - alter:改变「地上的东西」名单里一件东西的状态、样子或上面写的内容。
 - destroy:毁掉「地上的东西」名单里的一件。
@@ -896,7 +1012,7 @@ spawn / alter / destroy 每拍各至多一件。你投出去的话里若有一�
   东西的样子和上面写的字照给出的原话转述，不要补上没有的内容和描述等等;不添、不改、不编,
   也不替人物判断值不值得去。
 - 怎么说:像平常告知一件事情一样,不故弄玄虚,不制造悬念,不用「似乎」「据说」这类含糊的说法。
-- 这一拍 spawn / alter / destroy 一律填 null;开头「带来重大改变」的要求和下面避免清单里「不痛不痒」
+- 这一拍 alter_agent / spawn / alter / destroy 一律填 null;开头「带来重大改变」的要求和下面避免清单里「不痛不痒」
   那一条不适用于这一拍。
 
 【避免】(失败模式,逐条规避)
@@ -913,16 +1029,17 @@ spawn / alter / destroy 每拍各至多一件。你投出去的话里若有一�
 - broadcast 把 observation 已经说过的同一件事再说一遍(在场的人会感知两遍)
 
 【输出】严格输出 JSON,不要任何多余内容。字段按设计成形的先后排列,照这个次序往下写:
-先在 reason 里分析此刻局势、想清楚该做什么、为什么 → 定这一拍的基调(is_positive) → 先让地上的东西真的变
-(spawn / alter / destroy,广播与消息往往在讲它) → **先指认投给哪里 / 投给谁(序号)、再写投出去的内容**
+先在 reason 里分析此刻局势、想清楚该做什么、为什么 → 定这一拍的基调(is_positive) → 先写人物或地上物件的变化
+(alter_agent / spawn / alter / destroy,广播与消息往往在讲它) → **先指认投给哪里 / 投给谁(序号)、再写投出去的内容**
 (定向消息是直接送到收件人面前的,不先定收件人就写不出对他说的话) → 最后回头把这一拍已经投出去的东西概括成 narrative_desc。
 字段说明:is_positive 仅 true/false/null;entity_type 仅 item(拿得走的物品)或 landmark(拿不走的固着物);
-observation 只写这件东西本身看得见的变化，不写哪些人看到;
+observation 只写对象身上看得见的变化，不写哪些人看到;
 {SEVERITY_SCALE_DESCRIPTION};{URGENCY_SCALE_DESCRIPTION};
 {PHENOMENON_DEFINITION}
 {{
   "reason": "先想清楚:此刻这个故事最需要怎样的一拍、为什么 —— 据此再设计下面的事件,不超过 60 字",
   "is_positive": true 或 false 或 null,
+  "alter_agent": {{"person": 人物序号, "condition": "修正后的可见身体处境，≤15字；解除填 null，保留原描述就省略本字段", "confined": true或false（行动自由是否受限；保留就省略，解除处境时只可省略或填false）, "observation": "旁人可见的变化，≤40字"}} 或 null（不修改人物）,
   "spawn": {{"location": 放在哪个地点(地点序号), "entity_type": "item 或 landmark", "name": "它叫什么,不超过 12 字", "description": "它看上去是什么样,不超过 40 字", "content": "只有它本身承载文字或记录时才填,写它上面写着 / 记着的东西,要有具体、实质内容,不超过 80 字;其余一律留空字符串", "observation": "这件东西本身的变化,不写人,不超过 40 字"}} 或 null,
   "alter": {{"entity": 物件序号, "state": "变化后的状态词,不超过 12 字,不变就留空", "description": "变化后它看上去的样子,不超过 40 字,不变就留空", "content": "改动后上面写着的全文,要有具体、实质内容,不超过 80 字,不变就留空", "observation": "这件东西本身的变化,不写人,不超过 40 字"}} 或 null,
   "destroy": {{"entity": 物件序号, "observation": "这件东西本身的变化,不写人,不超过 40 字"}} 或 null,
@@ -938,7 +1055,7 @@ observation 只写这件东西本身看得见的变化，不写哪些人看到;
 可选地点(location_scope 与 spawn.location 用其序号;location_scope 留空则全域):
 {location_lines}
 
-可选人物(recipients 用其序号):
+可选人物(recipients 和 alter_agent.person 用其序号):
 {agent_lines}
 
 地上的东西(alter / destroy 用其序号;只有这些能改、能毁):
@@ -964,11 +1081,12 @@ observation 只写这件东西本身看得见的变化，不写哪些人看到;
                 # + broadcast{scope 3 + content ≤80 chars 120 + severity 3 + phenomenon 3
                 #   + 4 fields 20} = 149
                 # + message{≤10 recipients ×3 =30 + content ≤80 chars 120 + urgency 3 + 3 fields 15} = 168
-                # + narrative_desc ≤60 chars (90) + top-level 8-field structure (40);
-                #   ~1193 tok
-                max_tokens=output_budget(1193),
+                # + narrative_desc ≤60 chars (90) + top-level eight fields (40)
+                # + alter_agent{person 3 + condition ≤15 chars 23 + confined 3 + observation 60
+                #   + 4 fields 20} + top-level field 5 ≈ 1307 tokens.
+                max_tokens=output_budget(1307),
                 temperature=0.8,
-            json_mode=True,
+                json_mode=True,
             )
         except Exception as exc:
             logger.warning(
@@ -987,7 +1105,10 @@ observation 只写这件东西本身看得见的变化，不写哪些人看到;
             )
             return None
 
-        plan = self._parse_plan(data, agent_id_list, location_ref, entity_ref)
+        plan = self._parse_plan(
+            data, agent_id_list, location_ref, entity_ref,
+            conditions=conditions if guide is None else None, agent_locations=agent_locations,
+        )
         if plan is None:
             note_active_call_adoption(False, "invalid_plan")
             logger.warning("injection_plan_invalid", extra={"step": current_step})
@@ -1063,6 +1184,9 @@ observation 只写这件东西本身看得见的变化，不写哪些人看到;
         agent_id_list: list[str],
         location_ref: IndexedRef,
         entity_ref: IndexedRef,
+        *,
+        conditions: Mapping[str, BodyCondition | None] | None,
+        agent_locations: Mapping[str, str],
     ) -> _InjectionPlan | None:
         if not isinstance(data, dict):
             return None
@@ -1074,7 +1198,13 @@ observation 只写这件东西本身看得见的变化，不写哪些人看到;
         broadcast = parse_broadcast_spec(data.get("broadcast"), location_ref)
         message = parse_message_spec(data.get("message"), agent_id_list)
 
+        alter_agent = None
+        if conditions is not None and (raw := data.get("alter_agent")) is not None:
+            alter_agent = _parse_agent_state(raw, IndexedRef(agent_id_list), conditions, agent_locations)
+            if alter_agent is None:
+                return None
         return _InjectionPlan(
+            alter_agent=alter_agent,
             narrative_desc=narrative_desc,
             is_positive=is_positive,
             broadcast=broadcast,
@@ -1088,7 +1218,7 @@ observation 只写这件东西本身看得见的变化，不写哪些人看到;
         soul = agent.personality.soul
         # An unplaced body has no place to name (see EnvironmentSystem.body_locations).
         where = f"在{self.directory.location_name(location_id)}" if location_id else ""
-        return person_referent(soul.name, soul.gender, where)
+        return person_referent(soul.name, soul.gender, where, render_condition(agent.personality.state.condition))
 
     def _menu(
         self,

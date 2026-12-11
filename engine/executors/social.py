@@ -101,6 +101,11 @@ _EMPTY_CTX: dict[str, Any] = {"relation": None, "about_other": [], "about_topic"
 # Recent factual memories injected per side, picked as for the goal judge and interrupt evaluation.
 _TALK_RECENT_FACTUAL_K = 5
 
+
+def _held_names(environment: EnvironmentSystem, agent_id: str) -> str:
+    return "、".join(item.name for item in environment.get_items_of(agent_id)) or "无"
+
+
 def _talk_target(other_id: str | None, listeners: "list[Ref]") -> ActionTarget:
     """A talk's target: the other party is acted on and claimed, the named listeners reached,
     filed exactly as the decision layer does, since this rebuilds the action for feedback.
@@ -210,6 +215,8 @@ _DIALOGUE_SYSTEM: str = f"""\
 你是中立的叙事者。基于给定双方各自的处境，客观写出他们之间的一段对话。你不代入任何一方，只如实呈现这场交谈会怎样发生。
 
 【约束】
+- 对白涉及物件时，开口前谁持有什么，以各栏的「开口前手上的东西」为准；物件状态以【现场】给出的为准。别把一人手上的东西写到另一人手上，也别用旧记忆盖过眼前的归属。
+- 注意一个界限，如果是为了叙事，剧情需要，人物虚假声称持有某物，这个情况可以算例外。
 - **谈完之后，有一点东西该不一样了，有实质的变化。** 面对面说话，是他们此刻改变「谁知道什么」的机会：把自己
   那一栏里对方还不知道的说出去一点、把话挑明、把某件事定死、翻脸、松口、死咬着不松口——都算，
   也远不止这几样，怎样都行，只要不是白谈一场。
@@ -226,7 +233,6 @@ _DIALOGUE_SYSTEM: str = f"""\
 - 不要说教、不要把心事直白说尽、不要背景信息倾倒、不要书面腔。
 - 注意人物生死信息的一致性：若材料同时描述某人已经死亡和此刻仍然在场，应结合给定上下文处理这一矛盾，不凭空补充解释。比如某人已经死亡了，但是现在看到他就在眼前。
 - 注意不要让经历和认识张冠李戴：比如材料里写的是“A偷走了某件东西”，对话中不能把它嫁接成B的经历，说成“B偷走了某件东西”。
-- 注意物品归属不要张冠李戴，对话前需先阅读清楚物品归属以及状态。比如明明“物品a由A持有”，但是对话中说成“物品a由B持有”，这是明显错误的。
 - 交谈只是说话：交出、打开、毁掉东西要另外去做，对白里只写成说了、答应了；万一当场动了手，也只能是说话人自己手上或此处地上摆着的东西，旁人手上的不行。比如【现场】里写着某物由A持有，B就递不出它。
 - 语言简练口语，长短随情境，不必每句等长。
 - 对话中涉及他人时，应符合逻辑、常识和地理空间限制，不能把不在场的人写成当场参与交谈或执行行动。比如不能命令一个不在场的人攻击对方。
@@ -520,6 +526,8 @@ class SocialExecutor(ActionExecutor):
 
         dialogue: list[dict] = []
         bystander_view = ""
+        initiator_held = _held_names(environment, initiator_id)
+        target_held = _held_names(environment, target_id)
         if initiator is not None and target is not None:
             if live:
                 dialogue = await self._live_dialogue(
@@ -552,6 +560,8 @@ class SocialExecutor(ActionExecutor):
                     turns=_MAX_DIALOGUE_TURNS,
                     initiator_ctx=initiator_ctx,
                     target_ctx=target_ctx,
+                    initiator_held=initiator_held,
+                    target_held=target_held,
                     scene=scene,
                     now_step=step,
                 )
@@ -579,7 +589,6 @@ class SocialExecutor(ActionExecutor):
                     location=location, step=step,
                 )
             changed = entity_changes.record_text()
-            # All first-person memories depend only on the transcript and what it changed: one batch.
             listener_ids = _present_listeners(
                 state.listener_ids, environment=environment, agents=agents,
                 anchor_id=initiator_id, exclude={initiator_id, target_id},
@@ -590,11 +599,13 @@ class SocialExecutor(ActionExecutor):
                 summary_i_r, summary_t_r, *listener_facts = await asyncio.gather(
                     self._memory_summary(
                         agent=initiator, other_id=target_id, other_name=target_name, transcript=transcript,
+                        held_at_opening=initiator_held,
                         entity_changes=changed, purpose=state.purpose, is_initiator=True,
                         now_step=step, environment=environment, expected_outcome=state.expected_outcome,
                     ),
                     self._memory_summary(
                         agent=target, other_id=initiator_id, other_name=initiator_name, transcript=transcript,
+                        held_at_opening=target_held,
                         entity_changes=changed, purpose=state.purpose, talk_topic=state.talk_topic,
                         is_initiator=False, now_step=step, environment=environment,
                         expected_outcome=state.expected_outcome,
@@ -1016,6 +1027,8 @@ class SocialExecutor(ActionExecutor):
         talk_topic: str = "",
         initiator_ctx: dict,
         target_ctx: dict,
+        initiator_held: str,
+        target_held: str,
         scene: str,
         now_step: int,
     ) -> tuple[list[dict], str]:
@@ -1047,11 +1060,11 @@ class SocialExecutor(ActionExecutor):
         # Shared with the trace annotation, so the leak review reads exactly what the model saw.
         lane_a = (
             f"{initiator.personality.to_prompt_context(include_emotion=True, include_goals=False)}"
-            f"{initiator_condition}\n{initiator_ctx_text}"
+            f"{initiator_condition}\n{initiator_ctx_text}\n开口前手上的东西：{initiator_held}"
         )
         lane_b = (
             f"{target.personality.to_prompt_context(include_emotion=True, include_goals=False)}"
-            f"{target_condition}\n{target_ctx_text}"
+            f"{target_condition}\n{target_ctx_text}\n开口前手上的东西：{target_held}"
         )
         # What B knows of why A came: only the topic A states up front, never the purpose.
         stated = (
@@ -1078,9 +1091,11 @@ class SocialExecutor(ActionExecutor):
         facts = (
             GivenFacts()
             .add(f"{initiator_name} 的处境", initiator_condition)
-            .add(f"{initiator_name} 手上的", initiator_ctx_text)
+            .add(f"{initiator_name} 的关系与记忆", initiator_ctx_text)
+            .add(f"{initiator_name} 开口前手上的东西", initiator_held)
             .add(f"{target_name} 的处境", target_condition)
-            .add(f"{target_name} 手上的", target_ctx_text)
+            .add(f"{target_name} 的关系与记忆", target_ctx_text)
+            .add(f"{target_name} 开口前手上的东西", target_held)
             .add("对话目的", f"{initiator_name}想就「{purpose}」与{target_name}交谈。")
             .add("开口点明的来意", talk_topic)
             .add("发起者的期望", expected_outcome)
@@ -1350,6 +1365,7 @@ class SocialExecutor(ActionExecutor):
         other_id: str,
         other_name: str,
         transcript: str,
+        held_at_opening: str,
         entity_changes: str,
         purpose: str,
         is_initiator: bool,
@@ -1393,9 +1409,10 @@ class SocialExecutor(ActionExecutor):
 
 """ + _PRESENT_RELATIONS_INPUT + """
 【约束】
+ - 「开口前我手上的东西」只说明我在谈话开始时持有什么。我手上没有的东西，我不能凭此断定在谁手上。
  - fact 里提到我认识的人时,不妨带上其名字,便于日后回想;若我惯以称谓相称,可把名字附在称谓后(形如「称谓（名字）」)。这只是便于回想的建议,不必生硬套用、更不必每处都加括号;陌生人用描述,不臆造名字。
  - 要区分已经发生、正在发生、将要发生的事情：把“我现在要去超市”写成“我去了超市”、把“我命令他帮我收拾行李”写成“他已经帮我收拾行李”，都是禁止的。
- - 东西有没有易手、改变或做出来，以所给【东西的实际变化】为准，对白里怎么说都不作数;比如对白里说了「给你」,而那里没写东西交出去,那就只是说了,东西还在原处。
+ - 谈话中东西有没有易手、改变或做出来，只以【东西的实际变化】为准。与实情相悖的说辞，或是对方自称持有而我无从证实的东西，我只记作谁说了什么，不能认为东西真的变了。
  - 先理解此刻的时间和我此刻所在地点。
 """ + CLOSED_WORLD_FACT_RULE_FIRST_PERSON + """
 
@@ -1413,6 +1430,7 @@ class SocialExecutor(ActionExecutor):
         user = f"""\
 {header_part}【我是谁】
 {agent.personality.to_prompt_context(include_emotion=True, include_goals=False)}{doer_condition}
+开口前我手上的东西：{held_at_opening}
 
 【刚结束的对话】
 {opening}{relation_part}{expected_part}
@@ -1428,6 +1446,7 @@ class SocialExecutor(ActionExecutor):
             "given_facts": GivenFacts()  # same source as user above
             .add("此刻何时何地", situation_header)
             .add("我的处境", doer_condition)
+            .add("开口前我手上的东西", held_at_opening)
             .add("刚结束的对话", opening)
             .add("我对在场者的关系", rels)
             # The addressee never saw the initiator's expectation; declaring it would blind
@@ -1505,7 +1524,7 @@ class SocialExecutor(ActionExecutor):
  2.不复述流水账:不逐句转写他们的对白,只记下落到我心里的那一点。
  3.不添他们没说过的话,也不替他们补上没挑明的意思。
  4.不混淆时态:将要发生的事不能写成已经发生。
- 5.不把嘴上说的交接当成真的:东西有没有易手、改变或做出来,以所给【东西的实际变化】为准;比如听见一句「给你」,而那里没写东西交出去,东西就还在原处。
+ 5.谁声称手上有什么，我只记作听到的话。东西有没有易手、改变或做出来，以【东西的实际变化】为准；比如只听见一句「给你」，我不能记成已经交了出去。
  6.提到我认识的人时,不妨带上其名字,便于日后回想;惯以称谓相称的,可把名字附在称谓后
    (形如「称谓（名字）」)。这只是便于回想的建议,不必生硬套用、更不必每处都加括号;
    陌生人用描述,不臆造名字。

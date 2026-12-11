@@ -24,7 +24,8 @@ const agent = (agent_id: string, carrying: { open?: Record<string, EntityView>; 
 
 const runner: NpcView = {
   npc_id: "n1",
-  public: { condition: "", displaced: false, carrying: {} },
+  public: { condition: "", displaced: false, carrying: {}, entity_transfers: [] },
+  shared: { entity_transfers: [] },
   private: { outcome: "", ongoing: false, carrying: { letter: thing(false) } },
 };
 

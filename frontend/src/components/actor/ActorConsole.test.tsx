@@ -114,3 +114,25 @@ describe("conversation close control", () => {
     }
   });
 });
+
+describe("errand task lists", () => {
+  it("groups ordered tasks before the expected outcome in the confirmation card", () => {
+    const markup = renderToStaticMarkup(consoleTree([
+      { kind: "asked", entry_id: "asked", time_label: "", step: 1, turn },
+      { kind: "said", entry_id: "said", time_label: "", step: 1, turn_id: "t",
+        words: "我打算请人取物并传话。", reason: null, reading: "", intent: null,
+        decision_summary: {
+          decision_summary_id: "summary", description: "我打算请人取物并传话。", operation: "errand",
+          target: { acts_on: [], claims: [], reaches: [] }, estimated_duration_seconds: 7200,
+          parameters: {
+            tasks: [{ type: "fetch", fetch_item_name: "通讯器" }, { type: "relay", announce: true, message: "谢谢" }],
+            expected_outcome: "取回物品并带到话。",
+          },
+        },
+      },
+    ]));
+    expect(markup).toContain("任务列表");
+    expect(markup).toMatch(/<ol[^>]*><li[^>]*>取回通讯器<\/li><li[^>]*>当众传话/);
+    expect(markup.indexOf("任务列表")).toBeLessThan(markup.indexOf("预期结果"));
+  });
+});

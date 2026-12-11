@@ -1,30 +1,29 @@
 """World-state mutation channel: the channel behind NarrativeEditor's private-effect rule.
 
-Private effects must go through this one channel, not scattered state edits in the author layer.
+The channel applies world changes for both injection authors.
 
 Two authors change the world through it with asymmetric permissions, checked per author at
 apply time (``_permits``):
 
-- The human director (``Author.DIRECTOR``): every kind, on people and on errand bodies
-  (``Npc``) alike.
-- The narrative editor (``Author.SYSTEM``): may only place a new thing somewhere
-  (``SpawnMutation``), or change / destroy a thing lying on the ground, held by nobody. Anything
-  agents have their own causal claim on (life, injuries, location, held things) is off limits.
+- The human director (``Author.DIRECTOR``): may change existing people, errand bodies (``Npc``) and things.
+- The narrative editor (``Author.SYSTEM``): may introduce a background character, place a
+  new thing, change / destroy an unheld thing on the ground, or revise an active agent's
+  existing condition while the observed condition and location still match. Anything
+  agents have their own causal claim on (vitality, location, held things) is off limits.
 
 Don't move this table back into ``NarrativeEditor``: the editor generates in the background, and a
 thing on the ground at generation time may be picked up by landing time. Only the check at
 landing time is accurate.
 
-Invariant: every mutation carries its own observable description (``observation``)
+Invariant: each change reaches perception
 ================================================================================
-A world change nobody knows about splits world state from everyone's beliefs, so
-``observation`` is a required field on the base class. It also serves as ``cause`` when
-relocate tears down in-flight execution.
+Mutations carry an explicit observation. For relocation it also serves as the cause of
+interrupted executions.
 
 The other half: the description must actually reach people (``Audience``)
 ==========================================================================
-Delivery belongs to the channel, not to each kind: a missed per-kind delivery is silent. Each
-mutation only declares its ``Audience`` and ``_deliver`` does the delivery; agent-internal deltas
+The channel delivers explicit observations. Each such mutation declares its ``Audience`` and
+``_deliver`` does the delivery; agent-internal deltas
 are applied by the feedback layer (the Executor/Feedback boundary one level up). Declaring no
 audience must be an explicit, justified choice (e.g. KILL leaves the account to death handling).
 
@@ -38,10 +37,12 @@ normal death). So this module leaves death cleanup alone; redoing it would send 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict
+from typing import TYPE_CHECKING, Any
 
+from agent.definition import AgentDefinition
 from core.interfaces.action import (
     EntitySpawn, EntityStateChange, NpcEffect, Observed, TargetAgentEffect,
 )
@@ -140,9 +141,23 @@ class ConditionMutation(_MutationBase):
     description: str = ""
     confined: bool = False   # see BodyCondition.confined; ignored when lifting
 
+    # The editor may only revise the condition and location it observed while planning.
+    expected_condition: BodyCondition | None = None
+    expected_location_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AddAgentMutation(_MutationBase):
+    """Add an autonomous agent from its prepared definition."""
+
+    definition: AgentDefinition
+
+
+AddAgent = Callable[[AgentDefinition, int], Awaitable[str | None]]
 
 Mutation = (
     EntityMutation | SpawnMutation | VitalityMutation | RelocateMutation | ConditionMutation
+    | AddAgentMutation
 )
 
 
@@ -234,12 +249,14 @@ class Audience:
     displaced: tuple[str, ...] = ()
     """Agents moved by the mutation rather than walking there themselves (only relocate): a new
     ``location_id`` alone doesn't say whether the body walked the route or was put there."""
+    added_agent_id: str | None = None
 
     @property
     def principals(self) -> tuple[str, ...]:
-        """Who this change is about; also the self-exclusion list, since the person has their own
-        first-person record."""
-        return (self.effect.agent_id,) if self.effect is not None else ()
+        """Who this change is about, excluded from its third-person observation."""
+        if self.effect is not None:
+            return (self.effect.agent_id,)
+        return (self.added_agent_id,) if self.added_agent_id is not None else ()
 
 
 @dataclass(frozen=True)
@@ -260,6 +277,8 @@ class MutationOutcome:
     """What onlookers were given to perceive, per location: only the accounts actually recorded
     (none at a pseudo-location, none when death handling tells it instead)."""
 
+    added_agent_id: str | None = None
+
 
 class WorldMutationChannel:
     """Apply a validated ``Mutation`` to the world.
@@ -274,9 +293,11 @@ class WorldMutationChannel:
         environment: EnvironmentSystem,
         processor: ExecutionProcessor,
         seconds_per_step: int,
+        add_agent: AddAgent | None = None,
     ) -> None:
         self._environment = environment
         self._processor = processor
+        self._add_agent = add_agent
         # Only for ``npc_condition_fallback_steps``.
         self._seconds_per_step = seconds_per_step
 
@@ -285,7 +306,7 @@ class WorldMutationChannel:
         mutation: Mutation,
         *,
         step: int,
-        agents: Dict[str, "Agent"],
+        agents: Mapping[str, "Agent"],
         author: Author,
     ) -> MutationOutcome | None:
         """Land a mutation: change the world side, then deliver it to those who should know.
@@ -298,7 +319,7 @@ class WorldMutationChannel:
 
         ``author`` has no default: a default would silently grant a permission level.
         """
-        if not self._permits(author, mutation):
+        if not self._permits(author, mutation, agents):
             logger.warning(
                 "world_mutation_forbidden",
                 extra={"kind": type(mutation).__name__, "author": author.value, "step": step},
@@ -316,8 +337,24 @@ class WorldMutationChannel:
             )
             return None
 
-    def _permits(self, author: Author, mutation: Mutation) -> bool:
+    def _permits(
+        self, author: Author, mutation: Mutation, agents: Mapping[str, "Agent"],
+    ) -> bool:
         """The only copy of the permission table (see module docstring)."""
+        if isinstance(mutation, AddAgentMutation):
+            return author is Author.SYSTEM
+        if isinstance(mutation, ConditionMutation):
+            expected = mutation.expected_condition
+            if author is Author.DIRECTOR:
+                return expected is None
+            agent = agents.get(mutation.body_id)
+            return (
+                author is Author.SYSTEM and expected is not None
+                and agent is not None and agent.is_active
+                and agent.personality.state.condition == expected
+                and self._environment.get_body_location(mutation.body_id)
+                == (mutation.expected_location_id or UNPLACED)
+            )
         if author is Author.DIRECTOR:
             return True
         if isinstance(mutation, SpawnMutation):
@@ -329,13 +366,15 @@ class WorldMutationChannel:
         return False
 
     async def _change_world(
-        self, mutation: Mutation, *, step: int, agents: Dict[str, "Agent"],
+        self, mutation: Mutation, *, step: int, agents: Mapping[str, "Agent"],
     ) -> Audience | None:
         """``None`` = nothing happened."""
         if isinstance(mutation, EntityMutation):
             return self._apply_entity(mutation)
         if isinstance(mutation, SpawnMutation):
             return self._apply_spawn(mutation)
+        if isinstance(mutation, AddAgentMutation):
+            return await self._apply_add_agent(mutation, step=step)
         if isinstance(mutation, VitalityMutation):
             return self._apply_vitality(mutation, agents=agents)
         if isinstance(mutation, RelocateMutation):
@@ -346,7 +385,7 @@ class WorldMutationChannel:
         return None
 
     async def _deliver(
-        self, audience: Audience, *, step: int, agents: Dict[str, "Agent"],
+        self, audience: Audience, *, step: int, agents: Mapping[str, "Agent"],
     ) -> MutationOutcome | None:
         """The only place that delivers a mutation's perception. ``None`` means nothing landed.
 
@@ -355,7 +394,7 @@ class WorldMutationChannel:
         ``_here_and_now`` for every kind.
         """
         landed = audience.world_changed
-        reached: list[str] = []
+        reached = [audience.added_agent_id] if audience.added_agent_id is not None else []
         effect = audience.effect
         if effect is not None:
             target = agents.get(effect.agent_id)
@@ -386,7 +425,9 @@ class WorldMutationChannel:
             (agent := agents.get(pid)) is not None and not agent.is_active
             for pid in audience.principals
         ):
-            return MutationOutcome(reached=tuple(reached), displaced=displaced)
+            return MutationOutcome(
+                reached=tuple(reached), displaced=displaced, added_agent_id=audience.added_agent_id,
+            )
 
         recorded: list[Observed] = []
         for observed in audience.observed:
@@ -404,6 +445,7 @@ class WorldMutationChannel:
             reached.extend(self._onlookers_at(location, audience.principals, agents))
         return MutationOutcome(
             reached=tuple(dict.fromkeys(reached)), displaced=displaced, observed=tuple(recorded),
+            added_agent_id=audience.added_agent_id,
         )
 
     def _here_and_now(self, agent_id: str) -> Situation:
@@ -425,7 +467,7 @@ class WorldMutationChannel:
         )
 
     def _onlookers_at(
-        self, location_id: str, principals: tuple[str, ...], agents: Dict[str, "Agent"],
+        self, location_id: str, principals: tuple[str, ...], agents: Mapping[str, "Agent"],
     ) -> list[str]:
         """The living people standing there who will read this ambient next step.
 
@@ -487,6 +529,20 @@ class WorldMutationChannel:
             return None
         return Audience(observed=(Observed(location_id=mutation.location_id, text=mutation.observation),))
 
+    async def _apply_add_agent(self, mutation: AddAgentMutation, *, step: int) -> Audience | None:
+        if self._add_agent is None:
+            return None
+        agent_id = await self._add_agent(mutation.definition, step)
+        if agent_id is None:
+            return None
+        return Audience(
+            observed=(Observed(
+                location_id=self._environment.get_body_location(agent_id),
+                text=mutation.observation,
+            ),),
+            added_agent_id=agent_id,
+        )
+
     def _entity_scope(self, entity: "WorldEntity") -> str | None:
         """Where this thing's change is visible right now. ``None`` = nobody can see it."""
         if entity.location_id:
@@ -495,7 +551,7 @@ class WorldMutationChannel:
         return self._environment.get_body_location(owner_id) if owner_id else None
 
     def _apply_vitality(
-        self, mutation: VitalityMutation, *, agents: Dict[str, "Agent"]
+        self, mutation: VitalityMutation, *, agents: Mapping[str, "Agent"]
     ) -> Audience | None:
         """Wound / heal / kill, entirely through the first-person effect (``world_changed=False``).
 
@@ -532,7 +588,7 @@ class WorldMutationChannel:
         )
 
     async def _apply_relocate(
-        self, mutation: RelocateMutation, *, step: int, agents: Dict[str, "Agent"]
+        self, mutation: RelocateMutation, *, step: int, agents: Mapping[str, "Agent"]
     ) -> Audience | None:
         """Move someone directly. Both location records must be written: the world side
         (``EnvironmentSystem``, the one world-side code reads) and the agent's own record
@@ -601,17 +657,18 @@ class WorldMutationChannel:
         ))
 
     def _apply_condition(
-        self, mutation: ConditionMutation, *, step: int, agents: Dict[str, "Agent"],
+        self, mutation: ConditionMutation, *, step: int, agents: Mapping[str, "Agent"],
     ) -> Audience | None:
         """Apply or lift a lasting condition. Lifting when there's no condition = nothing happens.
 
-        No one is recorded as imposing it. For a person ``until_step=None`` (he can free himself);
-        an Npc can't, so ``None`` would be permanent and it falls back to a fixed duration.
+        A revision preserves the original source and lifetime. A newly imposed condition
+        stays until lifted, except on an Npc where it expires.
         """
-        description = mutation.description.strip()
-        where = self._environment.get_body_location(mutation.body_id)
-        observed = (Observed(location_id=where, text=mutation.observation),)
+        expected = mutation.expected_condition
+        description = mutation.description if expected is not None else mutation.description.strip()
         if self._environment.is_npc(mutation.body_id):
+            where = self._environment.get_body_location(mutation.body_id)
+            observed = (Observed(location_id=where, text=mutation.observation),)
             npc = self._environment.get_npc(mutation.body_id)
             if npc is None or (not description and npc.condition is None):
                 return None
@@ -633,15 +690,24 @@ class WorldMutationChannel:
             return None
         if not description and agent.personality.state.condition is None:
             return None
+        condition = None
+        if description:
+            if expected is None:
+                condition = BodyCondition(description=description, since_step=step, confined=mutation.confined)
+            else:
+                condition = replace(expected, description=description, confined=mutation.confined)
+        return self._agent_condition_effect(mutation.body_id, condition, mutation.observation)
+
+    def _agent_condition_effect(
+        self, agent_id: str, condition: BodyCondition | None, observation: str,
+    ) -> Audience:
         return Audience(
-            observed=observed,
+            observed=(Observed(location_id=self._environment.get_body_location(agent_id), text=observation),),
             effect=TargetAgentEffect(
-                agent_id=mutation.body_id,
-                factual_memory=mutation.observation,
-                condition_set=BodyCondition(
-                    description=description, since_step=step, confined=mutation.confined,
-                ) if description else None,
-                condition_cleared=not description,
+                agent_id=agent_id,
+                factual_memory=observation,
+                condition_set=condition,
+                condition_cleared=condition is None,
             ),
             # Like vitality: carried entirely in the effect.
             world_changed=False,

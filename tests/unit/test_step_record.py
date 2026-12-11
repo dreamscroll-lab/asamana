@@ -100,6 +100,23 @@ def test_events_are_ordered_and_numbered_once_per_step() -> None:
     assert sequencer.next_seq == 15
 
 
+def test_agent_additions_follow_broadcasts_and_precede_actions() -> None:
+    sequencer = EventSequencer(start_seq=10)
+    addition = {"kind": "injection", "added_agent_id": "new-agent"}
+    ordinary_injection = {"kind": "injection"}
+    message = {"kind": "message"}
+    broadcast = {"kind": "broadcast"}
+    action = {"kind": "action", "initiator_id": "new-agent"}
+
+    ordered = sequencer.order_events(
+        messages=[message], broadcasts=[broadcast], actions=[action],
+        injections=[ordinary_injection, addition],
+    )
+
+    assert ordered == [message, broadcast, addition, action, ordinary_injection]
+    assert [event["seq"] for event in ordered] == [10, 11, 12, 13, 14]
+
+
 @pytest.mark.asyncio
 async def test_a_snapshot_survives_the_file_round_trip(tmp_path) -> None:
     provider = FileSnapshotProvider(path=str(tmp_path))
@@ -110,7 +127,9 @@ async def test_a_snapshot_survives_the_file_round_trip(tmp_path) -> None:
     snapshot = WorldSnapshot(
         world_id="w", step=3, timestamp=datetime(2026, 1, 1),
         world_time={"label": "辰时", "hour": 8, "minute": 0},
-        state=WorldState(agents={"a": {"agent_name": "甲", "location_id": "hall"}}),
+        state=WorldState(
+            agents={"a": {"agent_name": "甲", "location_id": "hall", "created_step": 3}},
+        ),
         events=[{"kind": "action", "seq": 7, "initiator_id": "a", "parts": [],
                  "location_id": "hall", "affected_entity_ids": ["injected", "draft"],
                  "created_entity_ids": ["draft"]}],

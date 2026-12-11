@@ -387,6 +387,30 @@ export class Staging {
     return beside >= 0 ? beside : any;
   }
 
+  /** Use the fixture-adjacency rule at the moment of a pickup, after earlier transfers land. */
+  positionBesideEntity(bodyId: string, entityId: string, locationId: string): { x: number; y: number } | null {
+    const entity = this.entities.effectiveEntities()[entityId];
+    const item = this.entities.entitySlotOf.get(entityId);
+    const room = this.host.map.rooms.get(locationId);
+    if (!room || !item || entity?.presence !== "at_location" || entity.presence_ref !== locationId) return null;
+    const taken = new Set(this.fixtureCells.get(locationId));
+    for (const id of this.slotOf.keys()) {
+      if (id === bodyId) continue;
+      const tok = this.host.token(id);
+      if (!tok || tok.locationId !== locationId) continue;
+      const cell = room.stand.findIndex((cell) => {
+        const point = this.host.map.iso(cell.x + 0.5, cell.y + 0.5);
+        return Math.hypot(point.x - tok.container.x, point.y - tok.container.y) < 1;
+      });
+      if (cell >= 0) taken.add(cell);
+    }
+    const cell = this.nearestCellBeside(room.stand, taken, item, (index) => {
+      const point = room.stand[index];
+      return point.rank * RANK_COST + (point.x - item.gx) ** 2 + (point.y - item.gy) ** 2;
+    });
+    return cell < 0 ? null : this.host.map.iso(room.stand[cell].x + 0.5, room.stand[cell].y + 0.5);
+  }
+
   /**
    * The pair of free cells, adjacent to one another, that best suits two wanted positions.
    *

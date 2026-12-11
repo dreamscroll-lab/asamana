@@ -11,6 +11,7 @@ from core.interfaces.perception import PerceivedIdentity
 from engine.broadcast import BroadcastChannel
 from engine.clock import GlobalClock
 from engine.narrative_editor import NarrativeEditorSettings
+from engine.assembly import build_runtime
 from engine.runtime import NarrativeRuntime
 from engine.scheduler import AgentScheduler
 from world import World
@@ -50,8 +51,9 @@ def emotion_view(emotion) -> dict | None:
 
 def make_action_runtime(container, config, world_id, world, registry, message_system) -> NarrativeRuntime:
     bc = BroadcastChannel()
-    return NarrativeRuntime(
+    return build_runtime(
         world_id=world_id,
+        agents=world.agents,
         clock=GlobalClock(world.clock_config),
         scheduler=AgentScheduler(),
         environment=world.environment,

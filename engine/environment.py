@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Dict, Iterable, List, Mapping
 
 from core.interfaces.action import (
-    EntitySpawn, EntityStateChange, ErrandOrder, NpcEffect,
+    EntitySpawn, EntityStateChange, ErrandTaskType, ErrandOrder, NpcEffect,
     errand_from_dict, errand_to_dict,
 )
 from core.interfaces.condition import condition_from_dict, condition_to_dict
@@ -24,6 +24,7 @@ from core.interfaces.entity import (
     ActiveErrand,
     BodyKind,
     EntityPresence,
+    EntityTransfer,
     Npc,
     WorldEntity,
     WorldEntityType,
@@ -81,6 +82,8 @@ def _npc_payload(npc: "Npc") -> dict[str, object]:
         "condition": condition_to_dict(npc.condition),
         "errand": None if errand is None else {
             "order": errand_to_dict(errand.order),
+            "return_pending": sorted(errand.return_pending),
+            "next_task": errand.next_task,
             "requester_id": errand.requester_id,
             "origin_id": errand.origin_id,
             "outbound": errand.outbound,
@@ -113,7 +116,9 @@ def _ambient_from_payload(payload: Mapping[str, object]) -> AmbientEvent:
     )
 
 
-def _npc_from_payload(npc_id: str, payload: Mapping[str, object]) -> "Npc":
+def _npc_from_payload(
+    npc_id: str, payload: Mapping[str, object],
+) -> "Npc":
     """Inverse of ``_npc_payload``. An unreadable errand is treated as not in progress: standing
     still beats being stuck halfway forever."""
     raw_errand = payload.get("errand")
@@ -121,13 +126,22 @@ def _npc_from_payload(npc_id: str, payload: Mapping[str, object]) -> "Npc":
     if isinstance(raw_errand, Mapping):
         order = errand_from_dict(raw_errand.get("order"))
         if order is not None:
+            pending = raw_errand.get("return_pending")
+            outbound = bool(raw_errand.get("outbound", True))
+            return_pending = {
+                i for i in pending if type(i) is int and 0 <= i < len(order.tasks)
+                and order.tasks[i].item_id
+            } if isinstance(pending, list) else set()
             errand = ActiveErrand(
-                order=order,
+                order=order, return_pending=return_pending,
+                next_task=coerce_int(raw_errand.get("next_task"),
+                                     default=0 if outbound else len(order.tasks),
+                                     minimum=0, maximum=len(order.tasks)),
                 requester_id=str(raw_errand.get("requester_id", "")),
                 origin_id=str(raw_errand.get("origin_id", "")),
-                outbound=bool(raw_errand.get("outbound", True)),
+                outbound=outbound,
                 # -1 matches no real step, so a corrupt payload's errand continues this beat.
-                assigned_step=int(raw_errand.get("assigned_step", -1) or -1),
+                assigned_step=coerce_int(raw_errand.get("assigned_step"), default=-1),
                 leg_remaining=int(raw_errand.get("leg_remaining", 0) or 0),
                 seen=str(raw_errand.get("seen", "")),
                 done=tuple(str(d) for d in (raw_errand.get("done") or [])),
@@ -238,6 +252,8 @@ class EnvironmentSystem:
         # stored: it happened where he stands now. Not ambient: errand lines would crowd its
         # 1-2 slots and push out real events.
         self._npc_outcomes: Dict[str, tuple[str, bool]] = {}
+        # Step-local observation facts persist in snapshots, never as pending work on restore.
+        self._npc_entity_transfers: Dict[str, list[EntityTransfer]] = {}
         # Observer-only: bodies teleported this beat, so the map doesn't draw it as a walk.
         self._npc_displaced: set[str] = set()
         self._carry_annotations: Dict[str, List[AmbientEvent]] = {}
@@ -395,12 +411,15 @@ class EnvironmentSystem:
         npc = self._npcs.get(order.npc_id)
         if npc is None or npc.errand is not None or npc.condition is not None:
             return False
+        if any(task.type is ErrandTaskType.FETCH and not task.item_id for task in order.tasks):
+            return False
         origin = self._location_of(requester_id) or ""
-        if not origin or origin in (IN_TRANSIT, UNPLACED):
+        if not origin or origin in (IN_TRANSIT, UNPLACED) or self._location_of(npc.npc_id) != origin:
             return False
         npc.errand = ActiveErrand(
             order=order, requester_id=requester_id, origin_id=origin,
             assigned_step=self._current_step,
+            return_pending={i for i, task in enumerate(order.tasks) if task.type is ErrandTaskType.DELIVER},
         )
         return True
 
@@ -624,6 +643,8 @@ class EnvironmentSystem:
         # Capture the scope before mutation: a held item that gets destroyed
         # loses its location, so the observation must fall back to where it was.
         prior_location = entity.location_id
+        prior_owner = entity.owner_id
+        prior_public = entity.is_public
         # Empty = leave it alone (see EntityStateChange).
         if change.new_name:
             entity.name = change.new_name
@@ -646,6 +667,27 @@ class EnvironmentSystem:
             # Must be public: visibility is "in my hands or public", so a non-public thing on
             # the ground would be invisible to everyone forever.
             entity.is_public = True
+
+        owner = entity.owner_id
+        npc_id = next((
+            body_id for body_id in (doer_id, owner, prior_owner)
+            if body_id and self.is_npc(body_id) and body_id in (owner, prior_owner)
+        ), None)
+        if npc_id and not entity.is_destroyed and prior_owner != owner:
+            location_id = (
+                self._location_of(doer_id) if doer_id else None
+            ) or (self._location_of(prior_owner) if prior_owner else prior_location)
+            if location_id and location_id not in (IN_TRANSIT, UNPLACED):
+                self._npc_entity_transfers.setdefault(npc_id, []).append(EntityTransfer(
+                    entity_id=entity.entity_id,
+                    name=entity.name,
+                    from_owner_id=prior_owner,
+                    to_owner_id=owner,
+                    location_id=location_id,
+                    audience=None if prior_public or entity.is_public else tuple(
+                        body_id for body_id in (prior_owner, owner) if body_id
+                    ),
+                ))
 
         if change.perception:
             scope = (
@@ -862,6 +904,7 @@ class EnvironmentSystem:
         self._current_world_time_label = world_time.time_label
         self._current_world_time_hour = world_time.hour_of_day
         self._npc_outcomes = {}
+        self._npc_entity_transfers = {}
         self._npc_displaced = set()
         self._step_annotations = {k: list(v) for k, v in self._carry_annotations.items()}
         self._carry_annotations = {}
@@ -1042,6 +1085,7 @@ class EnvironmentSystem:
                     **_npc_payload(npc),
                     "location_id": self._location_of(nid) or "",
                     "displaced": nid in self._npc_displaced,
+                    "entity_transfers": [asdict(transfer) for transfer in self._npc_entity_transfers.get(nid, [])],
                     # This beat's one line, written by its runner; None when nothing happened.
                     "outcome": (
                         {"text": self._npc_outcomes[nid][0], "ongoing": self._npc_outcomes[nid][1]}

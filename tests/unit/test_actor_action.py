@@ -177,7 +177,7 @@ async def test_words_read_as_an_action_name_targets_by_id(container, engine) -> 
     (ActionType.WORK, {}, {"physical_person_index": 1, "message_content": "不应传出的话"}),
     (ActionType.REST, {}, {"destination_index": 1}),
     (ActionType.COVERT, {}, {"person_indices": [1], "physical_entity_index": 1}),
-    (ActionType.ERRAND, {"errand_npc_index": 3, "errand_destination_index": 1}, {"person_indices": [1]}),
+    (ActionType.ERRAND, {"errand_npc_index": 3, "errand_destination_index": 1, "errand_tasks": [{"type": "look"}]}, {"person_indices": [1]}),
 ])
 async def test_free_text_and_autonomous_decisions_bind_only_relevant_fields(container, engine, action_type: ActionType, related: dict, unrelated: dict) -> None:
     packet = _packet()
@@ -302,8 +302,8 @@ def test_the_reading_prompt_leaves_out_what_only_weighs_what_to_do(engine) -> No
 def test_the_reading_fields_come_in_dependency_order(engine) -> None:
     system, _user = _intent_prompt(engine, "去玄武门")
     schema = system[system.index("【输出】"):]
-    order = ["reason", "decision", "selected_index", "person_indices", "errand_recipient_index",
-             "estimated_hours", "action_description", "talk_topic", "message_content", "errand_message",
+    order = ["reason", "decision", "selected_index", "person_indices",
+             "errand_tasks", "estimated_hours", "action_description", "talk_topic", "message_content",
              "expected_outcome", "urgency"]
     positions = [schema.index(f'"{key}"') for key in order]
     assert positions == sorted(positions)
@@ -366,4 +366,7 @@ def test_the_reading_knows_the_step_and_sizes_only_what_it_drafts(engine) -> Non
     task = system[system.index("【任务】"):system.index("【约束】")]
     assert "分量按这一步的时长来定" in task.split("\n3.")[1].split("\n4.")[0]
     constraints = system[system.index("【约束】"):system.index("【行动类型】")]
+    assert "所选行动类型、对象和任务参数必须与 action_description、expected_outcome 表达同一件事" in constraints
+    assert "意图和【已定下的】中已明确的内容优先，描述不得改变这些内容" in constraints
+    assert "参数值以描述为准" not in constraints
     assert "不因这一步有多长而把它扩大或缩小" in constraints

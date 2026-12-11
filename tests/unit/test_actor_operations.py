@@ -12,7 +12,7 @@ import pytest
 from agent.actor_operations import actor_operations, build_actor_decision_summary, build_actor_operation, requires_actor_interpretation
 from agent.decision import DecisionEngine, candidate_lists
 from agent.personality import ActionStatus
-from core.interfaces.action import ActionTarget, ActionType, Ref
+from core.interfaces.action import ActionTarget, ActionType, AgentAction, ErrandTaskRequest, ErrandTaskType, Ref
 from core.interfaces.actor import (
     ActorAction, ActorAnswerRejected, ActorConfirmation, ActorDecision, ActorDecisionSummary, ActorIntent, ActorIdleAnswer,
     ActorInterruptAnswer,
@@ -20,6 +20,8 @@ from core.interfaces.actor import (
 )
 from core.interfaces.llm import LLMScene
 from core.interfaces.perception import NpcIdentity, PerceivedNpc
+from core.interfaces.entity import WorldEntity, WorldEntityType
+from engine.environment import EnvironmentSystem
 from engine.run_control import StepWithdrawn
 from interaction.api.actor import _decode_answer, _decode_intent
 from tests.unit.test_actor_action import AWAY, HERE, _index_of, _packet
@@ -87,6 +89,7 @@ async def test_description_only_errand_binds_parsed_destination(container, desti
     provider = container.llm_router.get(LLMScene.ACTOR_INTENT)
     provider.fixed_response = json.dumps({
         "decision": "act", "action_description": "我让信使去门口看看", "errand_destination_index": destination_index,
+        "errand_tasks": [{"type": "look"}],
     })
     engine = DecisionEngine(container.llm_router)
     decision, _reason = await engine.interpret_actor_decision(intent.description, personality=_make_personality(), packet=packet, intent=intent, base=base)
@@ -111,12 +114,13 @@ async def test_description_only_errand_reaches_confirmation_after_full_binding(c
         environment.place_agent(agent_id=agent.agent_id, location_id=location_id)
     assert environment.spawn_npc(make_npc("Runner", gender="male", age=30, description="Runs errands"), location_id=location_id)
     npc_id = environment.all_npcs()[0].npc_id
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     assert turn.briefing.places
     provider = container.llm_router.get(LLMScene.ACTOR_INTENT)
     provider.fixed_response = json.dumps({
         "decision": "act", "action_description": "我请他去看看后回来", "errand_destination_index": destination_index,
+        "errand_tasks": [{"type": "look"}],
     })
     result = await runtime.actor_intent(ActorIntent(
         turn.turn_id, operation=ActorOperation.ERRAND, target=Ref.npc(npc_id),
@@ -164,7 +168,7 @@ def test_move_summary_duration_uses_scheduled_travel_time(travel_seconds: int, e
 async def test_self_operations_reject_missing_description_without_parsing(container, operation: str, description: str) -> None:
     runtime, _messages, agents = _setup(container, "operations-description-required")
     agents[0].interpret_actor_decision = AsyncMock(side_effect=AssertionError("An incomplete action must not parse"))
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     result = await runtime.actor_intent(ActorIntent(
         turn.turn_id, operation=ActorOperation(operation), target=Ref.agent(agents[0].agent_id), description=description,
@@ -220,13 +224,19 @@ def test_broadcast_and_errand_parameters_are_authoritative(container) -> None:
     engine = DecisionEngine(container.llm_router)
     broadcast = build_actor_operation(_intent("broadcast", Ref.place(packet.spatial.location_id), message="请来这里"), packet)
     assert broadcast.message_content == "请来这里" and broadcast.message_announce
-    errand = build_actor_operation(_intent("errand", Ref.npc("runner"), destination_id="xuanwu_gate",
-                                           item_id="sword", recipient_id=AWAY, message="请来这里", description="请他带话"), packet)
+    intent = _intent("errand", Ref.npc("runner"), destination_id="xuanwu_gate", tasks=(
+        ErrandTaskRequest(ErrandTaskType.DELIVER, item_id="sword", person_id=AWAY),
+        ErrandTaskRequest(ErrandTaskType.RELAY, message="请来这里", person_id=HERE),
+    ))
+    assert not requires_actor_interpretation(intent)
+    errand = build_actor_operation(intent, packet)
     bound = engine.bind_actor_action(errand, personality=_make_personality(), packet=packet)
-    assert bound.intent.errand.message == "请来这里" and bound.intent.errand.recipient_id == AWAY
+    delivery, relay = bound.intent.errand.tasks
+    assert delivery.item_id == "sword" and delivery.person_id == AWAY
+    assert relay.message == "请来这里" and relay.person_id == HERE
     assert "男" in errand.action_description
     with pytest.raises(ActorAnswerRejected, match="description_required"):
-        build_actor_operation(_intent("errand", Ref.npc("runner"), destination_id="xuanwu_gate", message="你好"), packet)
+        build_actor_operation(_intent("errand", Ref.npc("runner"), destination_id="xuanwu_gate"), packet)
     packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使"), busy=True)
     assert actor_operations("turn", Ref.npc("runner"), packet).operations[0].reason == "npc_busy"
 
@@ -235,18 +245,72 @@ def test_broadcast_and_errand_parameters_are_authoritative(container) -> None:
 async def test_errand_address_conflicts_are_refused_by_backend(container) -> None:
     packet = _packet()
     packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使", "男"))
-    parameters = {"destination_id": "xuanwu_gate", "message": "请来这里", "announce": True}
-    with pytest.raises(ActorAnswerRejected, match="errand_address_conflict"):
-        build_actor_operation(_intent("errand", Ref.npc("runner"), recipient_id=HERE, description="请他带话", **parameters), packet)
-    intent = _intent("errand", Ref.npc("runner"), description="交代清楚", **parameters)
+    with pytest.raises(ValueError):
+        _decode_intent({
+            "turn_id": "turn", "operation": "errand", "target": {"kind": "npc", "id": "runner"},
+            "parameters": {"tasks": [{"type": "relay", "person_id": HERE, "message": "请来这里", "announce": True}]},
+        })
+    intent = _intent("errand", Ref.npc("runner"), description="交代清楚", destination_id="xuanwu_gate")
     base = build_actor_operation(intent, packet)
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
-        "decision": "act", "action_description": "我让他传话", "errand_recipient_index": 1,
+        "decision": "act", "action_description": "我让他传话",
+        "errand_tasks": [{"type": "relay", "person_index": 1, "message": "请来这里", "announce": True}],
     })
     with pytest.raises(ActorAnswerRejected, match="errand_address_conflict"):
         await DecisionEngine(container.llm_router).interpret_actor_decision(
             intent.description, personality=_make_personality(), packet=packet, intent=intent, base=base,
         )
+
+
+@pytest.mark.asyncio
+async def test_actor_fetch_uses_the_requested_name_without_a_remote_item_list(container) -> None:
+    packet = _packet()
+    packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使"))
+    intent = _decode_intent({
+        "turn_id": "turn", "operation": "errand", "target": {"kind": "npc", "id": "runner"},
+        "description": "送剑，再把钥匙取回来", "parameters": {"destination_id": "xuanwu_gate", "tasks": [
+            {"type": "deliver", "item_id": "sword", "person_id": AWAY}, {"type": "fetch", "fetch_item_name": "钥匙"},
+        ]},
+    })
+    base = build_actor_operation(intent, packet)
+    env = EnvironmentSystem()
+    engine = DecisionEngine(container.llm_router, all_live_entities=env.all_live_entities)
+    provider = container.llm_router.get(LLMScene.ACTOR_INTENT)
+    payload = {
+        "decision": "act", "action_description": "我托信使去取钥匙",
+        "item_id": "model_supplied_id", "errand_item_id": "model_supplied_id",
+        "item_task": "deliver", "errand_item_task": "deliver",
+    }
+    provider.fixed_response = json.dumps(payload)
+    decision, _ = await engine.interpret_actor_decision(
+        intent.description, personality=_make_personality(), packet=packet, intent=intent, base=base,
+    )
+    def bind() -> AgentAction:
+        return engine.bind_actor_action(decision.action, personality=_make_personality(), packet=packet)
+
+    with pytest.raises(ActorAnswerRejected, match="errand_fetch_item_unresolved"):
+        bind()
+    env.register_entity(WorldEntity("gate_key", "钥匙", WorldEntityType.ITEM, presence_ref="xuanwu_gate"))
+    bound = bind()
+    delivery, fetch = bound.intent.errand.tasks
+    assert delivery.type is ErrandTaskType.DELIVER and delivery.item_id == "sword" and delivery.person_id == AWAY
+    assert fetch.type is ErrandTaskType.FETCH and fetch.item_id == "gate_key" and fetch.fetch_item_name == "钥匙"
+    summary = build_actor_decision_summary(decision, bound.target, packet, seconds_per_step=3600)
+    assert summary.parameters["tasks"] == [
+        {"type": "deliver", "item_id": "sword", "person_id": AWAY}, {"type": "fetch", "fetch_item_name": "钥匙"},
+    ]
+    env.register_entity(WorldEntity("second_key", "钥匙", WorldEntityType.ITEM, presence_ref="xuanwu_gate"))
+    with pytest.raises(ActorAnswerRejected, match="errand_fetch_item_unresolved"):
+        bind()
+
+    delivery_row = {"type": "deliver", "item_index": 1, "person_index": 2}
+    fetch_row = {"type": "fetch", "fetch_item_name": "钥匙"}
+    for rows in [[delivery_row, {**fetch_row, "fetch_item_name": "门锁"}], [fetch_row, delivery_row], [fetch_row]]:
+        provider.fixed_response = json.dumps({**payload, "errand_tasks": rows})
+        with pytest.raises(ActorAnswerRejected, match="operation_constraint_conflict"):
+            await engine.interpret_actor_decision(
+                intent.description, personality=_make_personality(), packet=packet, intent=intent, base=base,
+            )
 
 
 @pytest.mark.parametrize("payload", [
@@ -361,16 +425,14 @@ def _fixed_part(engine: DecisionEngine, intent, packet) -> tuple[str, dict]:
 @pytest.mark.parametrize("operation,fixed_keys", [
     ("move", {"selected_index", "destination_index"}),
     ("talk", {"selected_index", "person_indices"}),
-    ("errand", {"selected_index", "errand_npc_index", "errand_destination_index", "errand_message"}),
+    ("errand", {"selected_index", "errand_npc_index", "errand_destination_index", "errand_tasks"}),
 ])
 def test_the_fixed_part_of_an_operation_is_shown_as_slots_the_reading_keeps(container, operation, fixed_keys) -> None:
     packet = _packet()
     packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使", "男"))
     targets = {"move": Ref.place("xuanwu_gate"),
                "talk": Ref.agent(HERE), "errand": Ref.npc("runner")}
-    parameters = {"message": "请来这里"} if operation == "errand" else {}
-    if operation == "errand":
-        parameters["destination_id"] = "xuanwu_gate"
+    parameters = {"destination_id": "xuanwu_gate", "tasks": (ErrandTaskRequest(ErrandTaskType.LOOK),)} if operation == "errand" else {}
     intent = _intent(operation, targets[operation], description="平静地做", **parameters)
 
     section, fixed = _fixed_part(DecisionEngine(container.llm_router), intent, packet)
@@ -382,14 +444,17 @@ def test_the_fixed_part_of_an_operation_is_shown_as_slots_the_reading_keeps(cont
     assert fixed_keys <= fixed.keys()
 
 
-def test_operation_prompt_preserves_explicit_false_announce(container) -> None:
+def test_operation_prompt_preserves_task_order_and_private_audience(container) -> None:
     packet = _packet()
     packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使", "男"))
     intent = _intent("errand", Ref.npc("runner"), description="顺便看看那边的情况",
-                     destination_id="xuanwu_gate", announce=False)
+                     destination_id="xuanwu_gate", tasks=(
+                         ErrandTaskRequest(ErrandTaskType.LOOK),
+                         ErrandTaskRequest(ErrandTaskType.RELAY, person_id=HERE, message="请过来"),
+                     ))
     section, fixed = _fixed_part(DecisionEngine(container.llm_router), intent, packet)
-    assert fixed["errand_announce"] is False
-    assert '"errand_announce": false' in section
+    assert fixed["errand_tasks"] == [{"type": "look"}, {"type": "relay", "message": "请过来", "person_index": 1}]
+    assert "请过来" in section
 
 
 def _intent_section(engine: DecisionEngine, intent, packet) -> str:
@@ -405,7 +470,7 @@ def _intent_section(engine: DecisionEngine, intent, packet) -> str:
 
 @pytest.mark.parametrize("destination,expected", [
     (None, "我打算向信使（男）指派任务：去那边看看"),
-    ("xuanwu_gate", "指派任务：前往玄武门看看，去那边看看"),
+    ("xuanwu_gate", "我打算向信使（男）指派任务，叫他前往玄武门"),
 ])
 def test_the_fixed_thing_heads_the_intent_words(container, destination, expected) -> None:
     """The words are read as said about the fixed thing, so an omitted subject falls on it."""
@@ -445,16 +510,16 @@ async def test_constrained_interpretation_cannot_change_authority(container, cha
     packet = _packet()
     packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使", "男"))
     intent = _intent("errand", Ref.npc("runner"), destination_id="xuanwu_gate",
-                     message="请来这里", recipient_id=AWAY, description="说得温和")
+                     tasks=(ErrandTaskRequest(ErrandTaskType.RELAY, person_id=AWAY, message="请来这里"),), description="说得温和")
     base = build_actor_operation(intent, packet)
     payload = {"decision": "act", "selected_index": _index_of(ActionType.ERRAND),
-               "errand_message": "请来这里", "action_description": "我请信使温和地传话"}
+               "errand_tasks": [{"type": "relay", "person_index": 2, "message": "请来这里"}], "action_description": "我请信使温和地传话"}
     if change == "type":
         payload["selected_index"] = _index_of(ActionType.MOVE)
     elif change == "target":
-        payload["errand_recipient_index"] = 1
+        payload["errand_tasks"][0]["person_index"] = 1
     else:
-        payload["errand_message"] = "别来这里"
+        payload["errand_tasks"][0]["message"] = "别来这里"
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps(payload)
     with pytest.raises(ActorAnswerRejected, match="operation_constraint_conflict"):
         await DecisionEngine(container.llm_router).interpret_actor_decision(
@@ -482,7 +547,7 @@ async def test_send_reading_without_description_describes_what_it_bound(containe
     ("talk", {"physical_person_index": 2, "destination_index": 1}),
     ("physical", {"person_indices": [1], "message_content": "多余话语", "move_carry_indices": [1]}),
     ("work", {"person_indices": [1], "physical_person_index": 1}),
-    ("rest", {"destination_index": 1, "errand_announce": True}),
+    ("rest", {"destination_index": 1, "errand_tasks": "unrelated"}),
     ("covert", {"physical_entity_index": 1, "message_announce": True}),
     ("errand", {"person_indices": [1], "destination_index": 1}),
 ])
@@ -492,7 +557,7 @@ async def test_selected_operation_ignores_unrelated_output_fields(container, ope
     targets = {"move": Ref.place("xuanwu_gate"), "talk": Ref.agent(HERE),
                "physical": Ref.agent(HERE), "errand": Ref.npc("runner")}
     target = targets.get(operation, Ref.agent(packet.agent_id))
-    parameters = {"destination_id": "xuanwu_gate"} if operation == "errand" else {}
+    parameters = {"destination_id": "xuanwu_gate", "tasks": (ErrandTaskRequest(ErrandTaskType.LOOK),)} if operation == "errand" else {}
     intent = _intent(operation, target, description="具体行动", **parameters)
     base = build_actor_operation(intent, packet)
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
@@ -528,7 +593,7 @@ async def test_selected_physical_operation_rejects_rewritten_targets(container, 
 async def test_helping_a_person_with_redundant_person_indices_reaches_confirmation(container) -> None:
     world_id = "operations-help-person"
     runtime, _messages, agents = _setup(container, world_id, other_at="palace")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
         "decision": "act",
@@ -576,7 +641,7 @@ async def test_an_intent_that_conflicts_with_the_fixed_operation_reads_as_nothin
 @pytest.mark.asyncio
 async def test_constrained_interpretation_preserves_parameters_and_requires_confirmation(container) -> None:
     runtime, _messages, agents = _setup(container, "operations-constraint")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     provider = container.llm_router.get(LLMScene.ACTOR_INTENT)
     provider.fixed_response = json.dumps({
@@ -599,7 +664,7 @@ async def test_direct_submission_bypasses_parser_and_records_only_public_data(co
     world_id = "operations-direct"
     runtime, _messages, agents = _setup(container, world_id)
     agents[0].interpret_actor_decision = AsyncMock(side_effect=AssertionError("must not parse"))
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     result = await runtime.actor_intent(ActorIntent(turn.turn_id, operation=ActorOperation.BROADCAST,
         target=Ref.place("palace"), parameters=ActorOperationParameters(message="请来这里"), description=description))
@@ -621,7 +686,7 @@ async def test_direct_submission_bypasses_parser_and_records_only_public_data(co
 async def test_unclear_words_keep_where_the_reading_got_stuck(container) -> None:
     world_id = "operations-unclear-reading"
     runtime, _messages, agents = _setup(container, world_id)
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     agents[0].interpret_actor_decision = AsyncMock(return_value=(None, "只是一声叹息，没说要做什么"))
     assert (await runtime.actor_intent(ActorIntent(turn.turn_id, text="唉"))).status == "rejected"
@@ -637,7 +702,7 @@ async def test_unclear_words_keep_where_the_reading_got_stuck(container) -> None
 @pytest.mark.asyncio
 async def test_new_failed_intent_invalidates_old_confirmation(container) -> None:
     runtime, _messages, agents = _setup(container, "operations-invalidation")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     agents[0].interpret_actor_decision = AsyncMock(return_value=(ActorDecision(action=_work()), ""))
     first = await runtime.actor_intent(ActorIntent(turn.turn_id, text="工作"))
@@ -654,7 +719,7 @@ async def test_words_read_as_idling_are_confirmed_like_any_reading(container) ->
     from core.interfaces.actor import IDLE_OPERATION
 
     runtime, _messages, agents = _setup(container, "operations-idle-reading")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     agents[0].interpret_actor_decision = AsyncMock(return_value=(ActorDecision(idle=True), "说的是先等等"))
 
@@ -672,7 +737,7 @@ async def test_words_read_as_idling_are_confirmed_like_any_reading(container) ->
 @pytest.mark.parametrize("newer", ["failure", "direct", "withdraw"])
 async def test_inflight_old_intent_cannot_publish_after_newer_request_or_closed_turn(container, newer: str) -> None:
     runtime, _messages, agents = _setup(container, f"operations-stale-{newer}")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -713,7 +778,7 @@ async def test_constrained_long_verbatim_message_is_preserved_without_model_echo
     message = "请暂时留在原处，等我回来再说。" * 25
     operation = "errand"
     intent = _intent(operation, Ref.npc("runner"), description="平静地说",
-                     message=message, destination_id="xuanwu_gate", recipient_id=AWAY)
+                     tasks=(ErrandTaskRequest(ErrandTaskType.RELAY, person_id=AWAY, message=message),), destination_id="xuanwu_gate")
     base = build_actor_operation(intent, packet)
     provider = container.llm_router.get(LLMScene.ACTOR_INTENT)
     provider.fixed_response = json.dumps({
@@ -723,7 +788,7 @@ async def test_constrained_long_verbatim_message_is_preserved_without_model_echo
     result = await DecisionEngine(container.llm_router).interpret_actor_decision(
         intent.description, personality=_make_personality(), packet=packet, intent=intent, base=base)
     action = result[0].action
-    assert action.errand_message == message
+    assert action.errand_tasks[0].message == message
     system = provider.complete.call_args.args[0][0].content
     assert message not in system
 
@@ -735,7 +800,7 @@ async def test_constrained_details_can_fill_unspecified_business_parameters(cont
     packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使", "男"))
     targets = {"move": Ref.place("xuanwu_gate"), "physical": Ref.entity("sword"),
                "talk": Ref.agent(HERE), "errand": Ref.npc("runner")}
-    parameters = {"destination_id": "xuanwu_gate", "message": "请来这里"} if operation == "errand" else {}
+    parameters = {"destination_id": "xuanwu_gate"} if operation == "errand" else {}
     intent = _intent(operation, targets[operation], description="也照顾到在场的那个人", **parameters)
     base = build_actor_operation(intent, packet)
     payload = {"decision": "act", "action_description": "我照此行动"}
@@ -747,7 +812,7 @@ async def test_constrained_details_can_fill_unspecified_business_parameters(cont
         payload["person_indices"] = [1]
         payload["message_content"] = "我们说说话"
     else:
-        payload["errand_recipient_index"] = 1
+        payload["errand_tasks"] = [{"type": "relay", "person_index": 1, "message": "请来这里"}]
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps(payload)
     engine = DecisionEngine(container.llm_router)
     result = await engine.interpret_actor_decision(
@@ -760,7 +825,7 @@ async def test_constrained_details_can_fill_unspecified_business_parameters(cont
     elif operation == "talk":
         assert bound.target.acts_on[0] == Ref.agent(HERE)
     else:
-        assert bound.intent.errand.recipient_id == HERE and bound.intent.errand.message == "请来这里"
+        assert bound.intent.errand.tasks[0].person_id == HERE and bound.intent.errand.tasks[0].message == "请来这里"
 
 
 @pytest.mark.asyncio
@@ -772,7 +837,7 @@ async def test_constrained_details_can_fill_unspecified_business_parameters(cont
 async def test_invalid_explicit_operation_is_rejected_without_parsing_and_keeps_turn(container, intent_factory, reason) -> None:
     runtime, _messages, agents = _setup(container, f"operations-reject-{reason}")
     agents[0].interpret_actor_decision = AsyncMock(side_effect=AssertionError("must not parse"))
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     result = await runtime.actor_intent(intent_factory(turn.turn_id))
     assert result.status == "rejected" and result.reason == reason
@@ -788,7 +853,7 @@ async def test_shortcut_broadcast_records_the_spoken_message_in_sender_feedback(
 
     world_id = "operations-broadcast-feedback"
     runtime, _messages, agents = _setup(container, world_id, other_at="palace")
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     message = "大家准备好了吗？请留在这里！"
     result = await runtime.actor_intent(ActorIntent(
@@ -845,7 +910,7 @@ async def test_direct_self_operations_bypass_parser_and_persist_request(containe
     world_id = f"operations-self-{operation}"
     runtime, _messages, agents = _setup(container, world_id)
     agents[0].interpret_actor_decision = AsyncMock(side_effect=AssertionError("must not parse"))
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     assert turn.agent_id == agents[0].agent_id
     assert "character" not in vars(turn.briefing)
@@ -869,11 +934,11 @@ async def test_direct_self_operations_bypass_parser_and_persist_request(containe
 async def test_rejected_explicit_intent_persists_action_target_parameters_and_description(container) -> None:
     world_id = "operations-rejected-record"
     runtime, _messages, agents = _setup(container, world_id)
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     result = await runtime.actor_intent(ActorIntent(
         turn.turn_id, operation=ActorOperation.ERRAND, target=Ref.npc("unseen"),
-        parameters=ActorOperationParameters(destination_id="palace", message="请来这里"), description="语气温和",
+        parameters=ActorOperationParameters(destination_id="palace", tasks=(ErrandTaskRequest(ErrandTaskType.RELAY, announce=True, message="请来这里"),)), description="语气温和",
     ))
     assert result.status == "rejected"
     runtime.answer_actor(ActorIdleAnswer())
@@ -882,7 +947,7 @@ async def test_rejected_explicit_intent_persists_action_target_parameters_and_de
     said = next(e for e in thread if e["kind"] == "said")
     assert said["intent"]["operation"] == "errand"
     assert said["intent"]["target"] == {"kind": "npc", "id": "unseen"}
-    assert said["intent"]["parameters"]["message"] == "请来这里"
+    assert said["intent"]["parameters"]["tasks"][0]["message"] == "请来这里"
     assert said["intent"]["description"] == "语气温和"
     assert said["decision_summary"] is None and said["reason"] == result.reason
     assert next(e for e in thread if e["kind"] == "answered")["answer"] == {"idle": True}
@@ -948,7 +1013,7 @@ async def test_self_send_message_keeps_a_set_signature(container, anonymous: boo
 async def test_parsed_self_operation_records_selected_operation_and_description(container, operation: str) -> None:
     world_id = "operations-self-decision_summary-record"
     runtime, _messages, agents = _setup(container, world_id)
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     turn = await _next_turn(runtime, task)
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
         "decision": "act", "action_description": "我整理手头的账册",
@@ -981,20 +1046,15 @@ def test_operation_targets_use_runtime_world_facts_not_theme_presets(container, 
 
 
 @pytest.mark.asyncio
-async def test_errand_words_with_no_listener_are_taken_as_for_an_ai_character(container) -> None:
-    """Words with neither a recipient nor an announcement aren't refused for the actor: binding
-    keeps them as the order's brief, as it does for an AI-driven character."""
+async def test_look_task_ignores_unrelated_relay_words(container) -> None:
     packet = _packet()
     packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使", "男"))
-    message = "看清门口有几个人，回来报我"
-    intent = _intent("errand", Ref.npc("runner"), description="叮嘱一句",
-                     message=message, destination_id="xuanwu_gate")
+    intent = _intent("errand", Ref.npc("runner"), description="看清门口有几个人，回来报我", destination_id="xuanwu_gate")
     base = build_actor_operation(intent, packet)
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
         "decision": "act", "action_description": "我派信使去玄武门看看",
+        "errand_tasks": [{"type": "look", "message": "看清门口有几个人", "announce": True}],
     })
     result = await DecisionEngine(container.llm_router).interpret_actor_decision(
         intent.description, personality=_make_personality(), packet=packet, intent=intent, base=base)
-    action = result[0].action
-    assert action.errand_message == message
-    assert action.errand_recipient_id is None and not action.errand_announce
+    assert result[0].action.errand_tasks == (ErrandTaskRequest(ErrandTaskType.LOOK),)

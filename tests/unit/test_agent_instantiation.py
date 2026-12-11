@@ -1,4 +1,4 @@
-"""WorldInitializer._instantiate_agent contract: cognition is unconditionally LLM,
+"""instantiate_agent contract: cognition is unconditionally LLM,
 narrative tier is still carried by is_main_character.
 
 There is NO agent-level "rule cognition" mode: every agent — background included — is
@@ -15,8 +15,10 @@ from __future__ import annotations
 import pytest
 
 from engine.clock import WorldTimeConfig
-from world.initializer import WorldInitializer
-from world.models import AgentDefinition, AgentTier, EmotionState, SoulLayer
+from engine.environment import EnvironmentSystem
+from world.agent_factory import instantiate_agent
+from agent.definition import AgentDefinition, AgentTier
+from agent.personality import EmotionState, SoulLayer
 
 
 def _definition(agent_id: str, tier: AgentTier) -> AgentDefinition:
@@ -38,9 +40,9 @@ def test_every_agent_gets_the_full_llm_cognition_stack(
 ) -> None:
     """Both tiers are wired with reflection + relation evolution + memory: cognition mode is not
     a per-agent property, only the narrative tier is (CLAUDE.md §5)."""
-    initializer = WorldInitializer(container)
-    agent = initializer._instantiate_agent(  # noqa: SLF001
-        world_id="w", definition=_definition("a", tier)
+    agent = instantiate_agent(
+        container,
+        world_id="w", environment=EnvironmentSystem(), definition=_definition("a", tier)
     )
 
     # Narrative tier is preserved...
@@ -57,9 +59,9 @@ def test_cognition_mode_is_not_a_field_on_agent(container) -> None:
     A cheap guard: a reintroduced per-agent LLM-vs-rule gate would most likely be spelled one of
     these two ways, and this fails loudly.
     """
-    initializer = WorldInitializer(container)
-    agent = initializer._instantiate_agent(  # noqa: SLF001
-        world_id="w", definition=_definition("bg", AgentTier.BACKGROUND)
+    agent = instantiate_agent(
+        container,
+        world_id="w", environment=EnvironmentSystem(), definition=_definition("bg", AgentTier.BACKGROUND)
     )
 
     assert not hasattr(agent, "use_llm_cognition")
@@ -70,12 +72,13 @@ def test_memory_write_threshold_still_follows_narrative_tier(container) -> None:
     """is_main_character keeps this job: it is handed to MemorySystem, which
     uses it for the experiential write threshold (a narrative-fidelity knob, not a
     cognition-mode gate)."""
-    initializer = WorldInitializer(container)
-    main = initializer._instantiate_agent(  # noqa: SLF001
-        world_id="w", definition=_definition("main", AgentTier.MAIN)
+    main = instantiate_agent(
+        container,
+        world_id="w", environment=EnvironmentSystem(), definition=_definition("main", AgentTier.MAIN)
     )
-    bg = initializer._instantiate_agent(  # noqa: SLF001
-        world_id="w", definition=_definition("bg", AgentTier.BACKGROUND)
+    bg = instantiate_agent(
+        container,
+        world_id="w", environment=EnvironmentSystem(), definition=_definition("bg", AgentTier.BACKGROUND)
     )
 
     assert main.memory_system._is_main_character is True  # noqa: SLF001
@@ -89,9 +92,10 @@ def test_every_memory_renderer_gets_the_world_calendar(container) -> None:
     The default 0 means "the world starts at midnight" — no error, it just silently names the
     wrong day, so missing one wiring site makes no noise at all.
     """
-    initializer = WorldInitializer(container)
-    agent = initializer._instantiate_agent(  # noqa: SLF001
+    agent = instantiate_agent(
+        container,
         world_id="w",
+        environment=EnvironmentSystem(),
         definition=_definition("a", AgentTier.MAIN),
         clock_config=WorldTimeConfig(start_hour=4, seconds_per_step=10800),
     )

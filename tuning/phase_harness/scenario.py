@@ -10,7 +10,7 @@ from agent.memory_types import Memory, MemoryStream
 from agent.motivation import ExternalDriveType, ExternalGoal
 from agent.need import NeedType
 from agent.personality import parse_emotion_type
-from core.interfaces.action import ErrandOrder
+from core.interfaces.action import ErrandOrder, ErrandTask, ErrandTaskType
 from core.interfaces.message import Message
 from core.interfaces.perception import DEFAULT_ENTITY_STATE, AmbientEvent, Broadcast, BroadcastType
 from core.interfaces.urgency import Urgency, parse_urgency
@@ -163,9 +163,12 @@ def external_goals_from_scenario(
     return out
 
 
-def resolve_location_ref(ref: str, env) -> str | None:
+def resolve_location_ref(ref: str, env, *, origin: str = "") -> str | None:
     if not ref:
         return None
+    if ref == "$ADJACENT" and origin:
+        here = env.space.get(origin)
+        return next(iter(here.connections), None) if here else None
     # Resolve against the location roster (id or name); if unrecognized, keep the literal and let feasibility reject it.
     return env.space.resolve(ref) or ref
 
@@ -204,7 +207,7 @@ async def apply_action_scene(scenario: dict, world: World, run_step: int, id_by_
             state=str(it.get("state", DEFAULT_ENTITY_STATE)),
             description=str(it.get("desc", "")),
             presence=EntityPresence.HELD if holder else EntityPresence.AT_LOCATION,
-            presence_ref=holder or base_loc,
+            presence_ref=holder or resolve_location_ref(str(it.get("at") or base_loc), env, origin=base_loc),
         ))
 
     # The no-cognition tier: a scenario that sends someone on an errand needs that person to exist first. Name order, so action.bearer can refer to them by name.
@@ -224,7 +227,7 @@ async def apply_action_scene(scenario: dict, world: World, run_step: int, id_by_
             # Pre-set as already running an errand for someone else; the judge has to weigh it (same reason as conditions above).
             npc = env.all_npcs()[-1]
             env.assign_errand(
-                ErrandOrder(npc.npc_id, base_loc, ()),
+                ErrandOrder(npc.npc_id, base_loc, tasks=(ErrandTask(ErrandTaskType.LOOK),)),
                 requester_id=resolve_ref(str(busy), id_by_name, valid_ids),
             )
 

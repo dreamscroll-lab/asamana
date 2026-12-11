@@ -6,8 +6,9 @@
 import Phaser from "phaser";
 
 import type { Beat } from "./figures";
+import type { EntityTransferView } from "../types";
 import { toHex } from "../lib/color";
-import { ActionType, Deed, actedOnAgents, reachedAgents } from "../lib/contract";
+import { ActionType, Deed, Phase, RefKind, actedOnAgents, reachedAgents } from "../lib/contract";
 import type { Dir } from "./skins";
 import { type AgentToken, FONT, TEXT_RES } from "./types";
 
@@ -331,32 +332,44 @@ export const ITEM_GOLD = 0xd9a441;
 
 /** A thing flying from one pair of hands to another as itself, the gold star: as a ✉ it would read as a letter. */
 export function flyThing(host: FxHost, from: AgentToken, to: AgentToken): Promise<void> {
+  return flyThingBetween(host, from.container, to.container);
+}
+
+export function flyThingBetween(
+  host: FxHost, from: { x: number; y: number }, to: { x: number; y: number },
+): Promise<void> {
   return flyMessageArc(
-    host, from.container.x, from.container.y, to.container.x, to.container.y,
+    host, from.x, from.y, to.x, to.y,
     { color: ITEM_GOLD, glyph: "✦", ripple: ITEM_GOLD },
   );
 }
 
-/**
- * Whose hands a deed moves its things between, giver first: given into someone's hands, or taken
- * out of them. Read off the act's own record, so it holds in any view, including one that won't
- * show the thing in its new hands (something concealed, now in another's pocket). Null for any
- * other act, or when nothing changed hands (`affected_entity_ids` empty).
- */
-export function handOff(act: Beat): { from: string; to: string } | null {
-  if (act.action_type !== ActionType.physical || !act.affected_entity_ids?.length) return null;
-  const other = reachedAgents(act.target).find((id) => id !== act.agent_id);
-  if (!other) return null;
-  if (act.deed === Deed.relinquish) return { from: act.agent_id, to: other };
-  if (act.deed === Deed.seize) return { from: other, to: act.agent_id };
-  return null;
+/** A ground pickup gathers a gold ring inward onto the receiving body. */
+export function seizeEffect(host: FxHost, from: { x: number; y: number }, to: AgentToken): Promise<void> {
+  const gleam = host.add.circle(from.x, from.y, 12).setStrokeStyle(2.5, ITEM_GOLD).setDepth(31);
+  host.pushEphemeral(gleam);
+  host.tweens.add({ targets: gleam, x: to.container.x, y: to.container.y - 6, scale: 0.3, alpha: 0, duration: 480, ease: "Cubic.easeIn" });
+  burstParticles(host, to.container.x, to.container.y - 6, 0xe0c090, { count: 6, speed: 30, size: 2, duration: 420 });
+  return host.delayP(480);
 }
 
-function handOffArc(host: FxHost, act: Beat): void {
-  const ends = handOff(act);
-  const from = ends && host.token(ends.from);
-  const to = ends && host.token(ends.to);
-  if (from && to) void flyThing(host, from, to);
+export type EntityTransfer = Pick<EntityTransferView,
+  "entity_id" | "from_owner_id" | "to_owner_id" | "location_id">;
+
+/** Normalize actual physical item changes without consulting another frame's ownership. */
+export function entityTransfersOf(act: Beat): EntityTransfer[] {
+  if (act.action_type !== ActionType.physical || act.agent_id !== act.initiator_id
+    || act.shared?.succeeded === false
+    || act.not_executed || !act.affected_entity_ids?.length
+    || act.phase === Phase.begin || act.phase === Phase.ongoing_tick || act.phase === Phase.interrupt
+    || (act.deed !== Deed.seize && act.deed !== Deed.relinquish)) return [];
+  const other = act.target.reaches.find((ref) =>
+    (ref.kind === RefKind.agent || ref.kind === RefKind.npc) && ref.id !== act.agent_id)?.id ?? null;
+  return act.affected_entity_ids.map((entity_id) => ({
+    entity_id, location_id: act.location_id,
+    from_owner_id: act.deed === Deed.seize ? other : act.agent_id,
+    to_owner_id: act.deed === Deed.seize ? act.agent_id : other,
+  }));
 }
 
 // SEND_MESSAGE to named recipients: a pulse at the sender, then a ✉ arc to EACH recipient.
@@ -432,13 +445,6 @@ export function physicalEffect(host: FxHost, tok: AgentToken, act: Beat): void {
     case Deed.destroy:
       smashEffect(host, tok, act);
       break;
-    case Deed.seize:
-      seizeEffect(host, tok, act);
-      handOffArc(host, act);
-      break;
-    case Deed.relinquish:
-      handOffArc(host, act);
-      break;
     case Deed.operate:
       operateEffect(host, tok, act);
       break;
@@ -468,19 +474,6 @@ function thingPoints(
     else if (holder) points.push({ x: holder.container.x, y: holder.container.y - 6 });
   }
   return points;
-}
-
-// Take a thing: no violence. A gold gleam gathers INWARD onto the doer, the opposite of a smash.
-// Only from a marker: a thing taken from someone's hands flies from him to the doer (handOffArc),
-// so don't gleam it from the holder as well.
-function seizeEffect(host: FxHost, tok: AgentToken, act: Beat): void {
-  for (const m of thingPoints(host, tok, act)) {
-    if (!m.marker) continue;
-    const gleam = host.add.circle(m.x, m.y, 12).setStrokeStyle(2.5, ITEM_GOLD).setDepth(31);
-    host.pushEphemeral(gleam);
-    host.tweens.add({ targets: gleam, x: tok.container.x, y: tok.container.y - 6, scale: 0.3, alpha: 0, duration: 480, ease: "Cubic.easeIn" });
-  }
-  burstParticles(host, tok.container.x, tok.container.y - 6, 0xe0c090, { count: 6, speed: 30, size: 2, duration: 420 });
 }
 
 // Work a thing where it stands: it pulses in place. No shards (nothing broke), no gleam (nothing

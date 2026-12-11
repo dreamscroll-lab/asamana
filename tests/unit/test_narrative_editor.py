@@ -6,8 +6,7 @@ Contract (see the engine/narrative_editor.py module docstring):
 - Data-driven: no EventCategory / AgentEventType / GlobalEventType enums
 - The LLM picks the channels (broadcast / message fields in its JSON output)
 - Multiple channels may be used together
-- Private effects: world mutations go through engine/world_mutation.py; NarrativeEditor may only touch unheld
-  entities on the ground
+- World mutations go through engine/world_mutation.py
 - Agents react autonomously
 - Communication goes only through BroadcastChannel / MessageSystem
 """
@@ -18,6 +17,7 @@ import asyncio
 import gc
 import json
 from collections.abc import Sequence
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -27,6 +27,7 @@ from agent.memory import MemorySystem
 from agent.need import NeedEngine
 from agent.personality import PersonalityLayer, SoulLayer
 from agent.relation import RelationSystem
+from core.interfaces.condition import BodyCondition
 from core.interfaces.llm import LLMMessage, LLMResponse, LLMScene
 from core.interfaces.perception import Broadcast, BroadcastType
 from core.prompts import PHENOMENON_DEFINITION
@@ -35,12 +36,14 @@ from engine.clock import GlobalClock, WorldTime, WorldTimeConfig
 from engine.directory import LiveWorldDirectory
 from engine.environment import EnvironmentSystem
 from engine.space import SpaceManager
-from engine.narrative_editor import NarrativeEditorSettings, NarrativeEditor, _Menu
+from engine.narrative_editor import InjectionDecision, NarrativeEditorSettings, NarrativeEditor, _Menu
 from engine.execution_processor import ExecutionProcessor
 from engine.executors.registry import ActionExecutorRegistry
 from engine.injection import Author, InjectionDispatcher, InjectionRecord, serialize_injection
 from engine.message_system import MessageSystem
-from engine.world_mutation import WorldMutationChannel
+from agent.definition import AgentDefinition
+from tests.unit.world_setups import setup_of
+from engine.world_mutation import AddAgent, AddAgentMutation, WorldMutationChannel
 from providers.message.in_memory import InMemoryMessageProvider
 from core.interfaces.urgency import Urgency
 
@@ -50,7 +53,7 @@ _EMPTY_MENU = _Menu(places=[], entities=[], place_rows=[], entity_rows=[])
 
 def _gate(inject: bool = True, reason: str = "节奏需要") -> str:
     """Stub response for the reason-first pacing gate."""
-    return json.dumps({"reason": reason, "inject": inject})
+    return json.dumps({"reason": reason, "decision": "event" if inject else "none"})
 
 
 def _joined(messages) -> str:
@@ -147,11 +150,16 @@ def _narrative_editor(
         dispatcher=InjectionDispatcher(
             broadcast_channel=broadcast_channel or BroadcastChannel(),
             message_system=message_system,
-            mutation_channel=_mutation_channel(environment),
+            mutation_channel=_mutation_channel(
+                environment,
+                add_agent=kwargs.get("add_agent"),
+            ),
             environment=environment,
             directory=directory,
         ),
         directory=directory,
+        generate_character=kwargs.get("generate_character"),
+        remaining_agent_slots=kwargs.get("remaining_agent_slots"),
         settings=NarrativeEditorSettings(
             narrative_theme=kwargs.get("narrative_theme", "权力与亲情的撕扯"),
             enabled=kwargs.get("enabled", True),
@@ -173,11 +181,15 @@ def _messages(system: NarrativeEditor) -> MessageSystem:
     return system._dispatcher._message_system
 
 
-def _mutation_channel(environment: EnvironmentSystem | None = None) -> WorldMutationChannel:
+def _mutation_channel(
+    environment: EnvironmentSystem | None = None, *,
+    add_agent: AddAgent | None = None,
+) -> WorldMutationChannel:
     environment = environment or EnvironmentSystem()
     return WorldMutationChannel(
         environment=environment,
         seconds_per_step=3600,
+        add_agent=add_agent,
         processor=ExecutionProcessor(
             executor_registry=ActionExecutorRegistry(),
             environment=environment,
@@ -869,7 +881,7 @@ async def test_location_scope_true_is_not_read_as_the_first_place(container) -> 
 
 @pytest.mark.asyncio
 async def test_reason_first_gate_inject_false_skips(container) -> None:
-    """Reason-first gate returns inject=false -> no injection (even if a valid plan would follow)."""
+    """Reason-first gate returns none -> no injection (even if a valid plan would follow)."""
     world_id = "world-1"
     router = _EventRouter([_gate(inject=False), _plan_json(
         narrative_desc="本不该出现",
@@ -888,6 +900,84 @@ async def test_reason_first_gate_inject_false_skips(container) -> None:
     assert system.list_injections() == []
     # plan call never happened (gate blocked it); router called once (the gate)
     assert len(router.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decision", "remaining", "name", "premise", "expected"),
+    [
+        ("event", 0, {}, [], "event"),
+        ("none", 2, "证人", "正在寻找证人", "none"),
+        ("introduce_character", 2, "证人", "此人的利益持续受到影响", "introduce_character"),
+        ("introduce_character", 0, "证人", "此人的利益持续受到影响", "none"),
+        ("introduce_character", 2, " ", "此人的利益持续受到影响", "none"),
+        ("introduce_character", 2, "证人", [], "none"),
+        ("unknown", 2, "证人", "此人的利益持续受到影响", "none"),
+    ],
+)
+async def test_gate_only_parses_applicable_fields(
+    container, decision: str, remaining: int, name: object, premise: object, expected: str,
+) -> None:
+    payload = {"decision": decision, "reason": "局势变化", "name": name, "premise": premise}
+    router = _EventRouter([json.dumps(payload)])
+    system = _narrative_editor(container, router=router)
+    result = await system._decide_injection(_world_time(), "", _EMPTY_MENU, remaining)
+    assert result.decision is InjectionDecision(expected)
+    assert result.name == (name if expected == "introduce_character" else "")
+    assert result.premise == (premise if expected == "introduce_character" else "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admitted", [False, True])
+async def test_character_is_prepared_off_step_and_only_recorded_on_admission(container, admitted: bool) -> None:
+    env, agents, directory = _ground_world(container)
+    agent_id, name = "newcomer", "沈砚"
+    newcomer = _build_agent(container, world_id="world-1", agent_id=agent_id, name=name)
+    [definition] = setup_of({agent_id: {"name": name}}).characters
+
+    async def add(candidate: AgentDefinition, step: int) -> str | None:
+        if not admitted:
+            return None
+        env.place_agent(agent_id=agent_id, location_id="market")
+        agents[agent_id] = newcomer
+        return agent_id
+    generate = AsyncMock(return_value=definition)
+    add_agent = AsyncMock(side_effect=add)
+    payload = {"decision": "introduce_character", "name": name, "premise": "证人仍有自己的打算。"}
+    router = _EventRouter([json.dumps(payload)])
+    system = _narrative_editor(
+        container, router=router, directory=directory, environment=env,
+        generate_character=generate, add_agent=add_agent, remaining_agent_slots=lambda: 2,
+    )
+    plan = await system._generate_plan(
+        1, _world_time(1), "world", agents, _locations_of(agents), env.space, (), {}, guide=None,
+    )
+    assert plan is not None
+    assert len(router.calls) == 1
+    assert plan.mutations == [AddAgentMutation(observation="沈砚出现了。", definition=definition)]
+    assert plan.broadcast is None and plan.message is None
+    assert generate.await_args.args[:2] == (name, payload["premise"])
+    add_agent.assert_not_awaited()
+    assert system.list_injections() == []
+    assert agent_id not in agents
+    committed = await system._commit_plan(plan, 3, agents)
+    add_agent.assert_awaited_once_with(definition, 3)
+    if admitted:
+        assert committed is not None
+        assert name in committed.record.affected_names
+        assert committed.record.dispatched_to == ["mutation"]
+        assert committed.record.location_label == "西市"
+        assert committed.record.narrative_desc == plan.narrative_desc == "沈砚登场了。"
+        assert serialize_injection(committed.record)["added_agent_id"] == agent_id
+        assert committed.record.triggered_step == 3
+        assert agent_id in committed.target_ids
+        assert [(item.location_id, item.text) for item in committed.observations] == [
+            ("market", "沈砚出现了。"),
+        ]
+        assert system.list_injections() == [committed.record]
+    else:
+        assert committed is None
+        assert system.list_injections() == []
 
 
 @pytest.mark.asyncio
@@ -989,7 +1079,6 @@ async def test_characters_block_marks_the_dead_and_drops_their_living_attrs(cont
     """The dead are marked "已死亡" in the brief, with no location/vitality/situation (a leftover
     "生命垂危" would contradict the death notice); dead background characters don't count toward the
     distribution."""
-    from core.interfaces.condition import BodyCondition
 
     world_id = "world-1"
     dead = _build_agent(container, world_id=world_id, agent_id="a1", name="李建成")
@@ -1011,7 +1100,7 @@ async def test_characters_block_marks_the_dead_and_drops_their_living_attrs(cont
     assert "现位于" not in dead_line and "生命值" not in dead_line and "生命垂危" not in dead_line
     alive_line = next(line for line in brief.splitlines() if "李世民" in line)
     assert "已死亡" not in alive_line and "现位于" in alive_line
-    assert "背景角色:侍卫（已死亡）" in brief
+    assert "配角:侍卫（已死亡）" in brief
 
 
 @pytest.mark.asyncio
@@ -1031,7 +1120,7 @@ async def test_an_unplaced_body_names_no_place(container) -> None:
     line = next(line for line in brief.splitlines() if "李建成" in line)
     assert "现位于" not in line and "生命值" in line
     assert "某地" not in brief and "此处" not in brief
-    assert "背景角色:侍卫" in brief
+    assert "配角:侍卫" in brief
     roster_line = system._person_line(main, None)  # noqa: SLF001
     assert roster_line.startswith("李建成") and "在" not in roster_line
 
@@ -1041,7 +1130,6 @@ async def test_characters_block_puts_where_and_how_they_are_before_the_profile(c
     """Location, vitality and situation follow the identity header, ahead of background and other
     profile fields. Buried after a long background, they'd land in the middle, where attention is
     weakest."""
-    from core.interfaces.condition import BodyCondition
 
     world_id = "world-1"
     bound = _build_agent(container, world_id=world_id, agent_id="a1", name="李建成",
@@ -1562,6 +1650,13 @@ async def test_the_gate_reads_the_plans_map_and_aims(container) -> None:
     assert "上面写着：明日辰时开城门。" in gate_entities
     assert "约定、答应、「到时候再说」本身不是推进" in _INJECTION_AIMS
     assert _INJECTION_AIMS in gate[0].content and _INJECTION_AIMS in plan[0].content
+    assert "宁可不注入,也不要为了填空硬塞一件进来" in gate[0].content
+    assert "东西或地点本身不是介入的理由" in gate[0].content
+    assert (
+        "只有【近况】有证据表明，近期注入事件之后，故事并没有实质性推进或者改变，才考虑引入配角"
+        in gate[0].content
+    )
+    assert "仅有【已注入事件】的记录不足以作此判断" in gate[0].content
 
 
 @pytest.mark.asyncio
@@ -1766,6 +1861,116 @@ async def test_malformed_entity_slots_are_dropped(container, things) -> None:
     assert fired is None                           # the only channel came up empty -> not recorded, no quota used
     assert system.list_injections() == []
     assert env.get_entity("notice").state == "intact" and not env.get_entity("notice").is_destroyed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fields", "replacement", "confined"), [
+    ({"condition": "指尖仍发麻", "confined": False}, "指尖仍发麻", False),
+    ({"condition": "双腿仍发麻"}, "双腿仍发麻", True),
+    ({"confined": False}, "浑身麻痹", False),
+    ({"condition": None}, None, False),
+])
+async def test_editor_can_replace_or_clear_an_existing_condition(
+    container, fields: dict, replacement: str | None, confined: bool,
+) -> None:
+    env, agents, directory = _ground_world(container)
+    person = agents["a1"]
+    person.personality.set_condition(BodyCondition(
+        "浑身麻痹", source_agent_id="a2", since_step=1, until_step=4, confined=True,
+    ))
+    vitality = person.personality.state.vitality
+    router = _EventRouter([_gate(), _plan_json(alter_agent={
+        "person": 1, "vitality": 0, "location": "market", "observation": "肢体可以活动了。",
+        **fields,
+    })])
+    system = _narrative_editor(container, router=router, directory=directory, environment=env)
+    plan = await system._generate_plan(
+        1, _world_time(), "world-1", agents, _locations_of(agents), env.space, (), {}, guide=None,
+    )
+    assert plan is not None
+    assert "浑身麻痹" in router.calls[-1][1][-1].content
+    committed = await system._commit_plan(plan, 2, agents)
+    assert committed is not None and committed.record.dispatched_to == ["mutation"]
+    assert committed.target_ids == ("a1",)
+    assert any(o.text == "肢体可以活动了。" for o in committed.observations)
+    assert person.personality.state.vitality == vitality
+    assert env.get_body_location("a1") == "palace"
+    condition = person.personality.state.condition
+    if replacement:
+        assert condition == BodyCondition(
+            replacement, source_agent_id="a2", since_step=1, until_step=4, confined=confined,
+        )
+        assert not person.expire_condition(3)
+        assert person.expire_condition(4)
+        assert person.personality.state.condition is None
+    else:
+        assert condition is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["condition", "location"])
+async def test_editor_discards_stale_condition_correction_before_announcing_it(container, change: str) -> None:
+    env, agents, directory = _ground_world(container)
+    person = agents["a1"]
+    person.personality.set_condition(BodyCondition("双手被反绑", confined=True))
+    router = _EventRouter([_gate(), _plan_json(
+        alter_agent={"person": 1, "condition": None, "observation": "绳结松了。"},
+        broadcast={"content": "绳结松了。", "severity": "low"},
+        destroy={"entity": _ground_index(env, "notice"), "observation": "告示碎了。"},
+    )])
+    bc = BroadcastChannel()
+    system = _narrative_editor(container, router=router, directory=directory, environment=env, broadcast_channel=bc)
+    plan = await system._generate_plan(
+        1, _world_time(), "world-1", agents, _locations_of(agents), env.space, env.all_live_entities(), {}, guide=None,
+    )
+    assert plan is not None and plan.destroy is not None
+    if change == "condition":
+        person.personality.set_condition(BodyCondition("脚踝扭伤", since_step=2))
+    else:
+        env.move_body(body_id="a1", location_id="market")
+        person.personality.update_location(location="market")
+    expected = person.personality.state.condition
+    assert await system._commit_plan(plan, 2, agents) is None
+    assert person.personality.state.condition == expected
+    assert not bc.peek_pending()
+    assert not env.get_entity("notice").is_destroyed
+    assert not system.list_injections()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("slot", "reason"), [
+    ({"person": 1, "vitality": 0, "observation": "绳结松了。"}, "missing_state_fields"),
+    ({"person": 1, "condition": {}, "observation": "绳结松了。"}, "invalid_condition"),
+    ({"person": 1, "condition": "  ", "confined": False, "observation": "绳结松了。"}, "invalid_condition"),
+    ({"person": 1, "condition": None, "confined": True, "observation": "绳结松了。"}, "clear_while_confined"),
+    ({"person": 9, "condition": None, "observation": "绳结松了。"}, "invalid_person_index"),
+    ({"person": 1.9, "condition": None, "observation": "绳结松了。"}, "invalid_person_index"),
+    ({"person": 1.0, "condition": None, "observation": "绳结松了。"}, "invalid_person_index"),
+])
+async def test_editor_drops_invalid_condition_corrections(
+    container, slot: dict, reason: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    env, agents, directory = _ground_world(container)
+    original = BodyCondition("双手被反绑", confined=True)
+    agents["a1"].personality.set_condition(original)
+    router = _EventRouter([_gate(), _plan_json(
+        alter_agent=slot, broadcast={"content": "绳结松了。", "severity": "low"},
+    )])
+    broadcast_channel = BroadcastChannel()
+    system = _narrative_editor(
+        container, router=router, directory=directory, environment=env, check_interval=1,
+        broadcast_channel=broadcast_channel,
+    )
+    assert await _run_check(
+        system, current_step=1, world_time=_world_time(), world_id="world-1", all_agents=agents, space=env.space,
+    ) is None
+    assert agents["a1"].personality.state.condition == original
+    assert not broadcast_channel.peek_pending()
+    assert [
+        record.__dict__["reason"]
+        for record in caplog.records
+        if record.levelname == "WARNING" and record.message == "alter_agent_rejected"
+    ] == [reason]
 
 
 @pytest.mark.asyncio
@@ -1993,7 +2198,9 @@ async def test_a_guide_only_tells_so_world_changes_in_its_plan_are_ignored(conta
     from engine.narrative_editor import _Guide
 
     env, agents, directory = _ground_world(container)
+    agents["a1"].personality.set_condition(BodyCondition("双手被反绑", confined=True))
     router = _EventRouter([_plan_json(
+        alter_agent={"person": 1, "condition": None, "observation": "绳结松了。"},
         message={"recipients": [1], "content": "西市地上有一把短刀。"},
         spawn={"location": 1, "entity_type": "item", "name": "血书", "description": "一封血书",
                "content": "", "observation": "地上多了一封血书"},
@@ -2070,7 +2277,7 @@ async def test_the_briefing_names_every_person_place_and_thing_once(container) -
     )
 
     characters = brief.split("【角色】\n")[1].split("\n\n")[0]
-    assert "背景角色:李世民（在太极殿）、李元吉（已死亡）" in characters
+    assert "配角:李世民（在太极殿）、李元吉（已死亡）" in characters
     assert "其他人:王二（男，在西市）" in characters
     beyond = brief.split("【此外还有的】\n")[1].split("\n\n")[0].splitlines()
     assert beyond == ["地方:太极殿", "东西:密信（在李世民手上）、告示（在太极殿）"]

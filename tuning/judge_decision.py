@@ -47,7 +47,7 @@ def _agent_block(per_agent: list[dict[str, Any]]) -> str:
     for a in per_agent:
         inp = a.get("inputs", {}) or {}
         out = a.get("outputs", {}) or {}
-        tier = "主角" if inp.get("is_main_character") else "背景角色"
+        tier = "主角" if inp.get("is_main_character") else "配角"
         traits = "、".join(inp.get("core_traits") or []) or "—"
         lines.append(f"### {a.get('agent_name')}（{tier}，位于 {inp.get('location', '?')}；性格特点：{traits}）")
         # Judgment lens

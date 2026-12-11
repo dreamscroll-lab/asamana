@@ -6,7 +6,8 @@ executors and the API read them.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from enum import Enum
 
 from core.interfaces.action import ErrandOrder
@@ -57,6 +58,21 @@ class EntityPresence(str, Enum):
     AT_LOCATION = "at_location"   # presence_ref = location_id
     HELD        = "held"          # presence_ref = the body holding it (either tier)
     DESTROYED   = "destroyed"     # presence_ref = None; terminal, gone from world
+
+
+@dataclass(frozen=True)
+class EntityTransfer:
+    """A completed handover at a place; a missing owner means the ground.
+
+    Audience is public (None) or the owners allowed to see a hidden handover.
+    """
+
+    entity_id: str
+    name: str
+    from_owner_id: str | None
+    to_owner_id: str | None
+    location_id: str
+    audience: tuple[str, ...] | None
 
 
 @dataclass
@@ -129,6 +145,15 @@ class WorldEntity:
         return content_is_public(self.presence, self.entity_type)
 
 
+def takeable_item_ids_named(
+    items: Iterable[WorldEntity], name: str, location_id: str,
+) -> tuple[str, ...]:
+    return tuple(
+        item.entity_id for item in items
+        if item.location_id == location_id and item.is_public and item.is_takeable and item.name == name
+    )
+
+
 def content_is_public(presence: EntityPresence, entity_type: WorldEntityType) -> bool:
     """Whether what a thing carries is readable by everyone present: it is fixed at a place (a
     stele, a notice). Otherwise its content is private to whoever holds it.
@@ -171,6 +196,9 @@ class ActiveErrand:
     leg_remaining: int = 0
     seen: str = ""
     done: tuple[str, ...] = ()
+    # An outstanding handover survives a restore; actual custody belongs to the environment.
+    return_pending: set[int] = field(default_factory=set)  # positions in the immutable task sequence
+    next_task: int = 0
 
 
 class BodyKind(str, Enum):

@@ -13,7 +13,7 @@ from core.interfaces.llm import LLMScene
 #: ``resolve_catalog`` reports it immediately.
 DEFAULT_LLM_KEY_ENV = "LLM_API_KEY"
 
-#: Maximum characters per world. See ``WorldConfigSection.max_agents``; at 16 the world-building
+#: Maximum characters in the initial cast. See ``WorldConfigSection.max_agents``; at 16 the world-building
 #: budget passes the 131072-token output cap of GLM-5.3 and qwen3.8-max.
 MAX_CAST_SIZE = 15
 
@@ -195,6 +195,8 @@ class EngineConfig(AsamanaConfigModel):
     # Not a lifetime total: a long run would spend it early and get no outside force afterwards.
     # Clustering within a window is allowed.
     max_injections_per_window: int = Field(default=3, ge=0)
+    # Lifetime quota per world, including introduced characters who have died.
+    max_introduced_characters: int = Field(default=2, ge=0)
     injection_quota_window: int = Field(default=20, gt=0)
     injection_check_interval: int = Field(default=5, gt=0)
     # AgentScheduler's gate: an idle agent with no pressure, urgent need or strong emotion is pulled

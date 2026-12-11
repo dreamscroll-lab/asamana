@@ -7,6 +7,7 @@ import pytest
 
 from config import load_config
 from config.loader import CONFIG_ENV_VAR
+from config.models import EngineConfig
 from providers.llm.catalog import resolve_catalog
 
 
@@ -93,9 +94,16 @@ def test_load_config_applies_engine_and_logging_defaults(tmp_path: Path) -> None
     config = load_config(config_path)
 
     assert config.engine.max_concurrent_llm == 16
+    assert config.engine.max_introduced_characters == 2
     assert config.logging.level == "INFO"
     assert config.logging.fmt == "json"
     assert config.logging.output == "stdout"
+
+
+def test_character_introduction_quota_accepts_zero_and_rejects_negative_values() -> None:
+    assert EngineConfig(max_introduced_characters=0).max_introduced_characters == 0
+    with pytest.raises(ValueError, match="max_introduced_characters"):
+        EngineConfig(max_introduced_characters=-1)
 
 
 def test_load_config_rejects_non_mapping_documents(tmp_path: Path) -> None:

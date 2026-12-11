@@ -40,7 +40,7 @@ async def test_actor_requests_record_context_and_result(
     runtime, _messages, agents = _setup(container, world_id, trace_sink=sink)
     app = NarrativeApplication(container, test_config)
     app._sessions[world_id] = SimpleNamespace(runtime=runtime)  # noqa: SLF001
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     previous = get_log_context()
     try:
         turn = await _next_turn(runtime, task)
@@ -96,7 +96,7 @@ async def test_actor_trace_flush_does_not_block_the_request(container, test_conf
     runtime, _messages, agents = _setup(container, "actor-slow-trace", trace_sink=sink)
     app = NarrativeApplication(container, test_config)
     app._sessions["actor-slow-trace"] = SimpleNamespace(runtime=runtime)  # noqa: SLF001
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     try:
         await _next_turn(runtime, task)
         container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = '{"decision":"unclear"}'
@@ -126,7 +126,7 @@ async def test_live_actor_trace_stays_annotatable_until_step_commit(container, t
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
         "decision": "act", "selected_index": _WORK_INDEX, "action_description": "誊抄奏章",
     })
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     try:
         await _next_turn(runtime, task)
         said = await app.actor_intent(world_id, ActorIntent(turn_id=runtime.actor.pending_turn.turn_id, text="抄奏章"))
@@ -168,7 +168,7 @@ async def test_the_confirmed_reading_is_the_decision_beat_and_the_others_are_sup
     app = NarrativeApplication(container, test_config)
     app._sessions[world_id] = SimpleNamespace(runtime=runtime)  # noqa: SLF001
     provider = container.llm_router.get(LLMScene.ACTOR_INTENT)
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     try:
         turn = await _next_turn(runtime, task)
         for words in ("抄一份", "誊抄奏章"):
@@ -204,7 +204,7 @@ async def test_answering_without_a_reading_supersedes_every_reading(container, t
     container.llm_router.get(LLMScene.ACTOR_INTENT).fixed_response = json.dumps({
         "decision": "act", "selected_index": _WORK_INDEX, "action_description": "誊抄奏章",
     })
-    task = asyncio.create_task(runtime.run_step(agents))
+    task = asyncio.create_task(runtime.run_step())
     try:
         turn = await _next_turn(runtime, task)
         await app.actor_intent(world_id, ActorIntent(turn_id=turn.turn_id, text="抄奏章"))

@@ -42,7 +42,7 @@ import InterruptQuestion from "./InterruptQuestion";
 import { goalChoices, type GoalRow } from "./goals";
 import SendButton, { SEND_HINT, isSendKey } from "../SendButton";
 import { useActorSubmission } from "./submission";
-import { describeDecisionSummary, describeIntent, reasonText } from "./decisionSummary";
+import { describeDecisionSummary, describeIntent, reasonText, type DecisionSummaryDetail } from "./decisionSummary";
 import { breakableAct, buildThread, conversationsOf, liveConversation, type ThreadItem } from "./thread";
 
 // The backend's cap on what the actor says at once (interaction/api/actor.py).
@@ -484,7 +484,7 @@ function Said({
       <div className="flex justify-end">
         <div className={CONSOLE_USER_MESSAGE}>{submitted ? <>
           <div>{submitted.headline}</div>
-          {submitted.details.map((detail, index) => <div key={index} className="text-xs opacity-80">{detail}</div>)}
+          <DecisionSummaryDetails details={submitted.details} className="text-xs opacity-80" />
         </> : item.words}</div>
       </div>
       {item.decision_summary && item.briefing ? (
@@ -504,6 +504,19 @@ function Said({
       )}
     </div>
   );
+}
+
+function DecisionSummaryDetails({ details, className }: { details: DecisionSummaryDetail[]; className: string }) {
+  return <>{details.map((detail, index) => (
+    <div key={index} className={className}>
+      {typeof detail === "string" ? detail : <>
+        <div>任务列表</div>
+        <ol className="list-decimal space-y-0.5 pl-5">
+          {detail.tasks.map((task, taskIndex) => <li key={taskIndex}>{task}</li>)}
+        </ol>
+      </>}
+    </div>
+  ))}</>;
 }
 
 function DecisionSummaryCard({
@@ -532,9 +545,7 @@ function DecisionSummaryCard({
       {decisionSummary.operation !== IDLE_OPERATION && (
         <div className="text-[12px] leading-relaxed text-slate-300">预计耗时：{decisionSummary.estimated_duration_seconds / 3600}h</div>
       )}
-      {text.details.map((d, i) => (
-        <div key={i} className="text-[12px] leading-relaxed text-slate-300">{d}</div>
-      ))}
+      <DecisionSummaryDetails details={text.details} className="text-[12px] leading-relaxed text-slate-300" />
       <div className="mt-1.5 flex items-center justify-end gap-2">
         {state === "pending" && (
           <button className={BTN_PRIMARY} disabled={busy} onClick={onConfirm}>确认</button>

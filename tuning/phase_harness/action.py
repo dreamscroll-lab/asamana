@@ -13,8 +13,10 @@ from core.container import Container
 from core.context import clear_log_context, set_log_context
 from core.logging import get_logger
 from core.interfaces.action import (
-    ErrandOrder, ActionResult, ActionTarget, ActionType, AgentAction, Ref,
+    ErrandOrder, ErrandTaskRequest, ErrandTaskType, ActionResult, ActionTarget, ActionType, AgentAction, Ref,
+    errand_to_dict,
 )
+from core.interfaces.entity import takeable_item_ids_named
 from core.prompts import render_condition
 from engine.executors import build_default_registry
 from engine.presence import attach_presence
@@ -41,7 +43,10 @@ def _result_view(r: ActionResult, name_by_id: dict | None = None) -> dict[str, A
         # Some checks branch on type (e.g. "accepted or not" only applies to errands); without it they'd have to guess.
         "action_type": getattr(r.action.action_type, "value", str(r.action.action_type)),
         "outcome": r.outcome,
-        "observation": r.observation,
+        "observations": [
+            {"location_id": observation.location_id, "text": observation.text, "strength": observation.strength}
+            for observation in r.observations
+        ],
         "succeeded": r.succeeded,
         "failure_reason": r.failure_reason,
         "detected": r.detected,
@@ -83,16 +88,7 @@ def _result_view(r: ActionResult, name_by_id: dict | None = None) -> dict[str, A
         ],
         # Delegated errands exist only when accepted; when declined this must be empty. The message they
         # carry is privileged content: including it gives the judge evidence and puts it under the id/step leak scan (same reason as above).
-        "errand_orders": [
-            {
-                "bearer": nm.get(o.npc_id, o.npc_id),
-                "destination_id": o.destination_id,
-                "item_id": o.item_id,
-                "recipient": nm.get(o.recipient_id, o.recipient_id),
-                "message": o.message,
-            }
-            for o in r.errand_orders
-        ],
+        "errand_orders": [errand_to_dict(order) for order in r.errand_orders],
         "npc_effects": [
             {"npc_id": e.npc_id,
              "condition": e.condition_set.description if e.condition_set else "",
@@ -127,12 +123,8 @@ def _build_agent_action(
                 acts_on=[other], claims=[other] if atype is ActionType.TALK else [],
             )
     elif atype == ActionType.MOVE:
-        if str(tgt or "") == "$ADJACENT":
-            loc = env.space.get(env.get_body_location(doer_id))
-            dest = next(iter(loc.connections.keys()), None) if loc else None
-            target = ActionTarget(acts_on=[Ref.place(dest)] if dest else [])
-        else:
-            target = ActionTarget(acts_on=[Ref.place(resolve_location_ref(str(tgt or ""), env))])
+        dest = resolve_location_ref(str(tgt or ""), env, origin=env.get_body_location(doer_id))
+        target = ActionTarget(acts_on=[Ref.place(dest)] if dest else [])
     elif atype == ActionType.PHYSICAL:
         it = spec.get("item_type", "agent")
         if it == "agent":
@@ -154,20 +146,31 @@ def _build_agent_action(
         bearer = next(
             (n for n in env.all_npcs() if n.name == str(tgt or "")), None,
         ) or next(iter(env.all_npcs()), None)
-        to = spec.get("to")
         if bearer is not None:
+            destination = resolve_location_ref(
+                str(spec.get("destination", "")), env, origin=env.get_body_location(doer_id),
+            )
+            if not destination:
+                raise ValueError("The scenario requires an errand destination")
+            tasks = []
+            for raw in spec["tasks"]:
+                task = ErrandTaskRequest(
+                    type=ErrandTaskType(raw["type"]), item_id=str(raw.get("item_id") or ""),
+                    person_id=resolve_ref(str(raw.get("person_id") or ""), id_by_name, valid_ids),
+                    fetch_item_name=str(raw.get("fetch_item_name") or ""),
+                    message=str(raw.get("message") or ""), announce=raw.get("announce") is True,
+                )
+                item_id = task.item_id
+                if task.type is ErrandTaskType.FETCH:
+                    matches = takeable_item_ids_named(env.all_live_entities(), task.fetch_item_name, destination)
+                    if len(matches) != 1:
+                        raise ValueError("The scenario must identify one item to fetch at the destination")
+                    item_id, = matches
+                tasks.append(task.bind(item_id))
             target = ActionTarget(acts_on=[Ref.npc(bearer.npc_id)])
             intent = ActionIntent(
                 purpose=spec.get("description", ""),
-                errand=ErrandOrder(
-                    npc_id=bearer.npc_id,
-                    destination_id=resolve_location_ref(str(spec.get("destination", "")), env),
-                    item_id=str(spec.get("carry", "")),
-                    recipient_id=(
-                        resolve_ref(str(to), id_by_name, valid_ids) if to else ""
-                    ),
-                    message=str(spec.get("say", "")),
-                ),
+                errand=ErrandOrder(npc_id=bearer.npc_id, destination_id=destination, tasks=tuple(tasks)),
             )
     return AgentAction(
         agent_id=doer_id, step=run_step, action_type=atype,

@@ -66,6 +66,9 @@ class FileSnapshotProvider(SnapshotProvider):
     def _world_setup_path(self, world_id: str) -> Path:
         return self._world_dir(world_id) / "world_setup.json"
 
+    def _runtime_agent_definitions_path(self, world_id: str) -> Path:
+        return self._world_dir(world_id) / "runtime_agent_definitions.json"
+
     def _world_map_path(self, world_id: str) -> Path:
         return self._world_dir(world_id) / "world_map.json"
 
@@ -163,8 +166,6 @@ class FileSnapshotProvider(SnapshotProvider):
             path.unlink(missing_ok=True)
 
     async def delete_world(self, world_id: str) -> None:
-        # Removes every step_*.json plus world_config.json / world_setup.json /
-        # world_map.json under this world's dir.
         # ignore_errors: partial trees / concurrent unlinks must not raise from a
         # whole-world purge — the operation is irreversible and best-effort by design.
         await asyncio.to_thread(
@@ -195,6 +196,14 @@ class FileSnapshotProvider(SnapshotProvider):
 
     async def delete_world_setup(self, world_id: str) -> None:
         await asyncio.to_thread(self._world_setup_path(world_id).unlink, missing_ok=True)
+
+    async def save_runtime_agent_definitions(self, world_id: str, data: dict[str, Any]) -> None:
+        target = self._runtime_agent_definitions_path(world_id)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(atomic_write_text, target, dump_json(data))
+
+    async def load_runtime_agent_definitions(self, world_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(read_json_file, self._runtime_agent_definitions_path(world_id))
 
     async def save_world_map(self, world_id: str, data: dict[str, Any]) -> None:
         target = self._world_map_path(world_id)

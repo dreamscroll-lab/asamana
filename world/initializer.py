@@ -9,13 +9,9 @@ from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
 from agent.agent import Agent, snapshot_agent_state
-from agent.decision import DecisionEngine
-from agent.memory import MemorySystem
-from agent.memory_types import importance_level
-from agent.goals import text_to_long_term_goal_entity
-from agent.need import NeedEngine
-from agent.personality import ActionStatus, AgentActivityStatus, PersonalityLayer, StateLayer
-from agent.relation import RelationSystem
+from agent.memory import memory_collection_name
+from agent.memory_types import MemoryStream, importance_level
+from agent.personality import ActionStatus
 from agent.state_codec import agent_state_from_record
 from core.container import Container
 from core.interfaces.relation import AgentRelation, relation_from_snapshot_dict, relation_to_snapshot_dict
@@ -26,7 +22,6 @@ from engine.clock import (
     WorldTime,
     WorldTimeConfig,
     parse_calendar_style,
-    resolve_step_seconds,
 )
 from engine.directory import LiveWorldDirectory
 from engine.environment import DEFAULT_MAX_NPCS, IN_TRANSIT, EnvironmentSystem
@@ -35,8 +30,10 @@ from core.interfaces.world_config import WorldConfig
 from worlds.tiled import CAST_ART_FIELDS, CHARACTERS_FILENAME
 
 from core.coerce import coerce_int
+from world.agent_factory import instantiate_agent
 from world.catalog import ActorCasting
-from world.models import AgentDefinition, AgentTier, NpcSeed, World, WorldEntitySeed
+from world.models import AgentDefinition, NpcSeed, World, WorldEntitySeed
+from world.agent_definitions import snapshot_definitions
 from core.interfaces.entity import Npc, WorldEntity, WorldEntityType
 from world.setup import MapPlaces, SetupHistoricalEvent, WorldLore, WorldSetup
 from world.stored_config import StoredWorldConfig, serialize_world_config
@@ -105,9 +102,11 @@ class WorldInitializer:
         self._instantiate_npc_seeds(setup.npc_seeds, environment)
         agents: dict[str, Agent] = {}
         for definition in setup.characters:
-            agent = self._instantiate_agent(
+            agent = instantiate_agent(
+                self._container,
                 world_id=world_id,
                 definition=definition,
+                environment=environment,
                 clock_config=clock_config,
                 casting=casting,
             )
@@ -166,113 +165,6 @@ class WorldInitializer:
             environment=environment,
             step_zero_snapshot=step_zero_snapshot,
             directory=directory,
-        )
-
-    def _instantiate_agent(
-        self,
-        *,
-        world_id: str,
-        definition: AgentDefinition,
-        clock_config: WorldTimeConfig = WorldTimeConfig(),
-        casting: ActorCasting | None = None,
-    ) -> Agent:
-        seconds_per_step = clock_config.seconds_per_step
-        # Closure from step → the world calendar's time label, injected into MemorySystem to render time
-        # spans in compressed summaries, so agent/ doesn't import engine.clock (the layer boundary holds;
-        # the translation membrane lives in the world layer).
-        def _time_label_for(step: int) -> str:
-            return WorldTime.from_step(step, clock_config).time_label
-        # The day-boundary side of the same membrane: the clock time at the world's start. Together with
-        # seconds_per_step it defines the world's timeline, from which memory prefixes count how many
-        # midnights have passed. "今日 / 昨日" is a difference in day boundaries, which can't be derived by
-        # dividing a duration (see core.prompts.render_memory). The start date isn't needed: it cancels out of the day difference.
-        world_start_second_of_day = WorldTime.from_step(0, clock_config).elapsed_seconds
-        # Static needs live in soul.innate_needs (baseline-ensured in build/from_dict, including all universal needs).
-        active_innate = [n for n in definition.soul.innate_needs if not n.is_hidden]
-        personality = PersonalityLayer(
-            soul=definition.soul,
-            state=StateLayer(
-                agent_id=definition.agent_id,
-                step=0,
-                emotion=definition.initial_emotion,
-                active_needs=[n.type.value for n in active_innate],
-                # Leave dominant_need empty: it's derived solely by NeedEngine.run()'s argmax(scores), computed on
-                # the agent's first cognition step from real perception. Don't pre-guess it at init with an
-                # intensity×weight formula that differs from run (it gets overwritten on the first step and may
-                # contradict it); record "no cognition yet" honestly as None.
-                dominant_need=None,
-                long_term_goals=list(definition.long_term_goals),
-                long_term_goal_entities=[
-                    text_to_long_term_goal_entity(t) for t in definition.long_term_goals
-                ],
-                # The short-term goal queue starts empty (see initialize). Don't seed rule templates here: restore
-                # would rebuild them into the FIFO queue as permanent placeholders. If the LLM fails, the queue
-                # stays empty and the next step tries again.
-                short_term_goals=[],
-                short_term_goal_entities=[],
-                current_location=definition.initial_location,
-                activity_status=AgentActivityStatus.IDLE,
-                action_status=ActionStatus.IDLE,
-                # Need intensity seed: active needs get innate's seed intensity; hidden needs stay out of
-                # need_intensities (their intensity falls back to innate.intensity in current_needs() when scoring).
-                need_intensities={n.type.value: n.intensity for n in active_innate},
-            ),
-        )
-        cast = casting is not None and casting.character_id == definition.agent_id
-        # The character an actor plays is main tier from then on, exit or not: the user lives the
-        # story through it, so it gets full perception fidelity, memory and retries.
-        is_main = definition.tier == AgentTier.MAIN or cast
-        memory_system = MemorySystem(
-            self._container.llm_router,
-            self._container.embedding,
-            self._container.vector_store,
-            world_id=world_id,
-            agent_id=definition.agent_id,
-            is_main_character=is_main,
-            time_label_for=_time_label_for,
-            world_start_second_of_day=world_start_second_of_day,
-            seconds_per_step=seconds_per_step,
-        )
-        from agent.reflection import ReflectionEngine
-
-        reflection_engine = ReflectionEngine(
-            self._container.llm_router,
-            memory_system,
-            personality,
-            agent_id=definition.agent_id,
-            seconds_per_step=seconds_per_step,
-            time_label_for=_time_label_for,
-            world_start_second_of_day=world_start_second_of_day,
-        )
-        relation_system = RelationSystem(world_id=world_id, agent_id=definition.agent_id)
-        from agent.relation_evolution import RelationEvolution
-
-        relation_evolution = RelationEvolution(
-            self._container.llm_router,
-            memory_system,
-            relation_system,
-            personality,
-            agent_id=definition.agent_id,
-        )
-        return Agent(
-            world_id=world_id,
-            agent_id=definition.agent_id,
-            personality=personality,
-            decision_engine=DecisionEngine(
-                self._container.llm_router,
-                seconds_per_step=seconds_per_step,
-                world_start_second_of_day=world_start_second_of_day,
-            ),
-            memory_system=memory_system,
-            need_engine=NeedEngine(llm_router=self._container.llm_router, seconds_per_step=seconds_per_step,
-                                   world_start_second_of_day=world_start_second_of_day),
-            relation_system=relation_system,
-            llm_router=self._container.llm_router,
-            is_main_character=is_main,
-            seconds_per_step=seconds_per_step,
-            world_start_second_of_day=world_start_second_of_day,
-            reflection_engine=reflection_engine,
-            relation_evolution=relation_evolution,
         )
 
     def _initialize_relations(self, *, world_id: str, agents: dict[str, Agent], setup: WorldSetup) -> None:
@@ -371,12 +263,6 @@ class WorldInitializer:
         if step_zero is None or not step_zero.setup:
             raise ValueError(f"No step-0 snapshot with a setup found for world {world_id!r}")
         setup = WorldSetup.from_dict(step_zero.setup)
-        agent_definitions = list(setup.characters)
-        if casting is not None and casting.character_id not in {d.agent_id for d in agent_definitions}:
-            raise ValueError(
-                f"World {world_id!r} has no character {casting.character_id!r} to cast the actor as"
-            )
-
         clock_config = self._clock_config_for(setup.lore, active_world_config)
         environment = EnvironmentSystem(
             active_world_config, clock_config=clock_config, max_npcs=self._max_npcs,
@@ -401,12 +287,29 @@ class WorldInitializer:
         # Everything below comes from this one snapshot, the last commit point: never pair it
         # with state another step wrote.
         latest = await self._container.snapshot.load(world_id, resume_step)
-        if latest is None or set(latest.state.agents) != {d.agent_id for d in agent_definitions}:
+        if latest is None:
+            raise ValueError(f"World {world_id!r} has no snapshot at step {resume_step}")
+        opening_ids = {d.agent_id for d in setup.characters}
+        if not opening_ids.issubset(latest.state.agents):
             raise ValueError(f"World {world_id!r} snapshot {resume_step} doesn't hold every character")
+        definitions = await snapshot_definitions(latest, setup.characters, self._container.snapshot)
+        for agent_id in definitions.keys() - opening_ids:
+            if resume_step == 0 or definitions[agent_id].is_main_character:
+                raise ValueError(f"Invalid added agent {agent_id!r} at step {resume_step}")
+        if casting is not None and casting.character_id not in definitions:
+            raise ValueError(f"World {world_id!r} has no character {casting.character_id!r} to cast the actor as")
+        agent_definitions = list(definitions.values())
         stored_states = {
             definition.agent_id: agent_state_from_record(latest.state.agents[definition.agent_id])
             for definition in agent_definitions
         }
+        # A discarded timeline can leave whole character namespaces outside this committed cast.
+        await self._container.vector_store.prune_world_collections(
+            world_id, keep={
+                memory_collection_name(world_id, definition.agent_id, stream)
+                for definition in agent_definitions for stream in MemoryStream
+            },
+        )
         held_relations: dict[str, list[AgentRelation]] = {}
         for payload in latest.state.relations.values():
             relation = relation_from_snapshot_dict(payload)
@@ -415,10 +318,13 @@ class WorldInitializer:
         resumed_participants = {pid for execution in active_executions for pid in execution.participant_ids}
 
         for definition in agent_definitions:
-            agent = self._instantiate_agent(
+            agent = instantiate_agent(
+                self._container,
                 world_id=world_id,
                 definition=definition,
+                environment=environment,
                 clock_config=clock_config,
+                step=latest.state.agents[definition.agent_id].get("created_step", 0),
                 casting=casting,
             )
             agents[agent.agent_id] = agent
@@ -724,12 +630,7 @@ class WorldInitializer:
                 minimum=0,
                 maximum=23,
             ),
-            # Step duration and the calendar anchor share a source: both are fixed by the world-building theme
-            # analysis and both are read from this world_time_config (already quantized from hours to seconds
-            # at the LLM boundary in _analysis_from_payload; this only reads it back). So it's naturally
-            # frozen: the lore is persisted with the world's setup and restore reads the same copy back, so
-            # a world's time pricing never drifts with deployment config, and no second frozen copy is needed.
-            seconds_per_step=resolve_step_seconds(time_config.get("seconds_per_step")),
+            seconds_per_step=lore.seconds_per_step,
         )
 
 

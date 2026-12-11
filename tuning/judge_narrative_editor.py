@@ -2,10 +2,10 @@
 
 Under test are the author layer's two narrative-editor LLM calls (engine/narrative_editor.py):
 
-- kind=gate — `_passes_llm_check`: a third-party pacing verdict that reads the briefing and
+- kind=gate — `_decide_injection`: a third-party pacing verdict that reads the briefing and
   decides whether something that brings major change should happen in the world now. Structure
   (valid JSON / reason-first / no step or id leak) is covered by deterministic checks; the judge
-  scores only pacing judgment quality: does the inject decision + reason faithfully read the
+  scores only pacing judgment quality: does the intervention decision + reason faithfully read the
   recent pacing state (lull / stalemate / just saturated), derived from analysis rather than a
   guess?
 - kind=plan — `_generate_injection_plan`: generates the event and picks channels. Structure (JSON
@@ -56,7 +56,7 @@ def criteria_for(kind: str) -> tuple[str, ...]:
 
 _GATE_SYSTEM = (
     "你是叙事仿真的质量评审。被评估的是一个作者层「叙事编辑」的**节奏判断**:它读一份叙事局势简报"
-    "(故事前提 / 角色 / 当前关系 / 近况 / 已注入事件),判断此刻世界**该不该**发生一件带来重大改变的事,"
+    "(故事前提 / 角色 / 当前关系 / 近况 / 已注入事件),判断此刻世界应继续自然推进、注入普通事件，还是引入配角,"
     "并给出一句理由。\n"
     "通用准则(据此判断决定是否站得住,**不是某场景的标准答案**):\n"
     "· 冷场 / 僵持 / 长时间无推进 → 倾向注入一拍打破僵局;\n"
@@ -64,7 +64,9 @@ _GATE_SYSTEM = (
     "祸福不论;宁可不注入,也不该为填空而放一件不痛不痒的事进来;\n"
     "· 刚注入过、张力已饱和、变故频仍 → 倾向暂不注入,把舞台让给人物消化;\n"
     "· 故事正自然推进、张力充足 → 不必干预。\n"
-    "评分以**扣分制**为主:满分(5)默认,只在发现**可指证的问题**时下调。**不要因为它的 inject 决定"
+    "· 选择引入配角时，理由应说明为什么需要一名新的自主角色，以及眼前事件过后他还有什么独立诉求。"
+    "一次事件就能提供的消息无须交给新角色，也不要预定新角色的选择。\n"
+    "评分以**扣分制**为主:满分(5)默认,只在发现**可指证的问题**时下调。**不要因为它的 decision"
     "不合你的预期就扣分**——任一方向只要 reason 由近况如实推出、与简报不相悖,就算合理。只在:理由空泛"
     "套话(如仅'节奏需要')、理由与近况明显相悖、或无视刚发生的强烈变故/明显冷场时,才扣分。只输出 JSON。"
 )
@@ -93,13 +95,13 @@ def _brief_block(brief: str) -> str:
 
 
 def _gate_prompt(meta: dict, outputs: dict, det: dict) -> str:
-    inject = outputs.get("inject")
+    decision = outputs.get("decision")
     return (
         f"## 场景:{meta.get('name')}\n"
         f"说明:{meta.get('description', '')}\n预期:{meta.get('expect', '')}\n"
         "(「说明/预期」是设计意图,只说何为合理,**不喂答案**;只依据下面的简报与编辑的实际决定判断。)\n\n"
         + _brief_block(outputs.get("brief", ""))
-        + f"\n## 编辑的节奏决定\n注入事件:{inject}\n"
+        + f"\n## 编辑的节奏决定\n本轮决定:{decision}\n"
         "(reason 见下方确定性预检里的原始裁定输出;请据简报近况评判这个决定 + 其理由是否站得住。)\n\n"
         "## 确定性预检(供参考)\n"
         f"{json.dumps(det, ensure_ascii=False)}\n\n"
@@ -132,6 +134,12 @@ def _plan_block(plan: dict | None) -> str:
             if alter.get(key)
         )
         lines.append(f"alter(改「{alter.get('entity_name')}」·{changes}):{alter.get('observation', '')}")
+    change = plan.get("alter_agent")
+    if change:
+        condition = change["condition"]
+        state = condition or "解除"
+        mark = "，行动自由受限制" if change["confined"] else ""
+        lines.append(f"alter_agent({change['person_name']}·处境{state}{mark}):{change['observation']}")
     destroy = plan.get("destroy")
     if destroy:
         lines.append(f"destroy(毁「{destroy.get('entity_name')}」):{destroy.get('observation', '')}")
@@ -168,7 +176,7 @@ def _plan_prompt(meta: dict, outputs: dict, det: dict) -> str:
         "3. craft(通道与轻重)——出现以下即扣:通道错配(面向众人的公开动静却只发 message、只该一人察觉的"
         "却全域广播)、severity/urgency 与事件轻重明显不符、message 内容以**第三人称**指称收件人(应是直接面向其)、"
         "广播 / 消息里说有东西出现、被改或被毁,却没用 spawn / alter / destroy 让它真的发生。\n"
-        "4. discipline(作者层纪律)——出现以下即扣:把伤亡/重大状态变化写成**既成机制事实**而非'他人感知到'、"
+        "4. discipline(作者层纪律)——出现以下即扣:无依据地更改已有处境、仅靠广播或消息宣称处境已改变、擅自改变生命值或生死、"
         "一锤定音直接**化解**张力或替人物做决定(含用造出 / 改动 / 毁掉一件东西了结张力)、"
         "喧宾夺主盖过人物自主、与【已注入事件】同批人/同手法**重复**。\n\n"
         "## 严格输出 JSON(reason 在前):\n"

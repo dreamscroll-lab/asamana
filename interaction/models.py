@@ -27,7 +27,7 @@ from core.interfaces.snapshot import WorldSnapshot
 from engine.environment import IN_TRANSIT
 from world.catalog import WorldCatalog
 from world.models import AgentDefinition
-from core.interfaces.entity import EntityPresence, WorldEntityType, content_is_public
+from core.interfaces.entity import EntityPresence, EntityTransfer, WorldEntityType, content_is_public
 from world.setup import WorldSetup
 from world.identity_color import MINDLESS_BODY_COLOR
 
@@ -218,10 +218,10 @@ class InnateNeedView:
 
 @dataclass(frozen=True)
 class AgentProfile:
-    """Static agent identity from the world's setup (GET …/agents/{id}/profile).
+    """Static agent identity from its definition (GET …/agents/{id}/profile).
 
     Distinct from ``AgentView`` (the mutable per-step state) — this is the
-    identity and inner life, revisable until confirmation and fixed afterward.
+    identity and inner life, fixed once the character enters the world.
     """
 
     agent_id: str
@@ -298,6 +298,7 @@ class SetupView:
     """A world's complete revisable setup, read-only after confirmation."""
 
     seconds_per_step: int
+    step_seconds_range: tuple[int, int]
     narrative_theme: str = ""
     opening_time: dict[str, Any] = field(default_factory=dict)
     characters: list[CharacterSetupView] = field(default_factory=list)
@@ -776,6 +777,16 @@ class AgentView:
 
 
 @dataclass(frozen=True)
+class EntityTransferView(EntityTransfer):
+    """A transfer with its original index within one NPC's step, not an event seq.
+
+    Public and shared lists preserve this index so renderers can merge them in mutation order.
+    """
+
+    index: int
+
+
+@dataclass(frozen=True)
 class NpcPublicView:
     """What anyone in an Npc's presence can see of it."""
 
@@ -783,6 +794,14 @@ class NpcPublicView:
     # Put here this beat by something outside the world rather than walked here.
     displaced: bool = False
     carrying: dict[str, EntityView] = field(default_factory=dict)
+    entity_transfers: list[EntityTransferView] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class NpcSharedView:
+    """Transfers known to their respective audiences, not to everyone around the NPC."""
+
+    entity_transfers: list[EntityTransferView] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -791,8 +810,8 @@ class NpcPrivateView:
     is the observer's alone.
 
     ``outcome`` is what happened to it this beat, as one third-person sentence written by its
-    runner; "" when nothing did. The engine keeps an Npc's doings out of every onlooker's
-    perception and off the emission timeline, which is why it is here and not an event. It
+    runner; "" when nothing did. This narrative stays private; physical transfers sit in
+    ``NpcView.public`` or ``NpcView.shared`` according to their audience. The outcome
     always happens where the body ends the step (the same-place invariant in
     ``NpcRunner._advance_one``).
     """
@@ -815,6 +834,7 @@ class NpcView:
 
     npc_id: str
     public: NpcPublicView = field(default_factory=NpcPublicView)
+    shared: NpcSharedView = field(default_factory=NpcSharedView)
     private: NpcPrivateView = field(default_factory=NpcPrivateView)
 
 
@@ -1213,12 +1233,33 @@ class _StepAssembler:
 
     def _npc(self, npc_id: str, record: Mapping[str, Any], belongings: dict[str, EntityView]) -> NpcView:
         happened = coerce_dict(record.get("outcome"))
+        transfers = [
+            EntityTransferView(
+                entity_id=str(transfer.get("entity_id") or ""),
+                name=str(transfer.get("name") or ""),
+                from_owner_id=coerce_optional_str(transfer.get("from_owner_id")),
+                to_owner_id=coerce_optional_str(transfer.get("to_owner_id")),
+                location_id=str(transfer.get("location_id") or ""),
+                audience=None if transfer.get("audience") is None else tuple(
+                    str(body_id) for body_id in coerce_list(transfer.get("audience"))
+                ),
+                index=index,
+            )
+            for index, transfer in enumerate(
+                coerce_dict(item) for item in coerce_list(record.get("entity_transfers"))
+            )
+            if transfer.get("entity_id") and transfer.get("location_id")
+        ]
         return NpcView(
             npc_id=npc_id,
             public=NpcPublicView(
                 condition=str(coerce_dict(record.get("condition")).get("description", "") or ""),
                 displaced=bool(record.get("displaced", False)),
                 carrying={k: v for k, v in belongings.items() if v.is_public},
+                entity_transfers=[transfer for transfer in transfers if transfer.audience is None],
+            ),
+            shared=NpcSharedView(
+                entity_transfers=[transfer for transfer in transfers if transfer.audience is not None],
             ),
             private=NpcPrivateView(
                 outcome=str(happened.get("text") or ""),

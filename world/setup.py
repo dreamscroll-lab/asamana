@@ -35,7 +35,7 @@ from core.prompts import (
     canonical_relation_label, relation_labels,
 )
 from core.validate import require_at_least, require_in_range, require_member, require_text
-from engine.clock import STEP_SECONDS_RANGE, WorldTimeConfig, resolve_step_seconds
+from engine.clock import DEFAULT_STEP_SECONDS, STEP_SECONDS_RANGE, WorldTimeConfig
 from world.identity_color import free_identity_color
 from world.models import (
     SUB_PLACE_LIMIT,
@@ -98,7 +98,11 @@ class WorldLore:
 
     @property
     def seconds_per_step(self) -> int:
-        return resolve_step_seconds(self.world_time_config.get("seconds_per_step"))
+        # Confirmed worlds keep their committed step length when the authoring range changes.
+        value = self.world_time_config.get("seconds_per_step")
+        if type(value) is int and value > 0:
+            return value
+        return DEFAULT_STEP_SECONDS
 
     def as_dict(self) -> dict[str, Any]:
         return {

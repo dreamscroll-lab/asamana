@@ -45,23 +45,19 @@ _NARRATION_SCENE = LLMScene.AGENT_ACTION_NARRATION.value
 # ---------------------------------------------------------------------------
 
 def _errand_texts(order: dict) -> list[str]:
-    """The narrative-layer text an errand carries.
-
-    Filter by exclusion rather than listing keys: ``*_id`` fields are code-layer coordinates and
-    ``bearer``/``recipient`` are already translated to names upstream; every other string gets
-    scanned. If an errand gains another text field it's scanned automatically. A safety net with a
-    hole is worse than none, because the missed field is the one nobody looks at twice.
-    """
-    return [
-        str(v) for k, v in order.items()
-        if isinstance(v, str) and not k.endswith("_id")
-    ]
+    """Entrusted words and fetch requests, excluding routing ids, tags and visible handovers."""
+    texts = [order.get("brief"), order.get("message")]
+    for task in order.get("tasks") or []:
+        if isinstance(task, dict):
+            texts.extend((task.get("fetch_item_name"), task.get("message")))
+    return [text for text in texts if isinstance(text, str) and text]
 
 
 def _texts_of_result(r: dict) -> list[str]:
-    # observation (the onlooker's downgraded text) is a narrative field written into onlookers' memory and embedded, so it's covered by the id/step leak scan too.
-    out: list[str] = [str(r.get("outcome") or ""), str(r.get("observation") or ""),
+    # Observations enter onlookers' memory and embeddings, so every location's text needs scanning.
+    out: list[str] = [str(r.get("outcome") or ""),
                       str(r.get("factual_memory") or ""), str(r.get("failure_reason") or "")]
+    out += [str(observation.get("text") or "") for observation in r.get("observations") or []]
     out += [str(d.get("line") or "") for d in (r.get("dialogue") or [])]
     out += [str(e.get("factual_memory") or "") for e in (r.get("target_effects") or [])]
     # A condition persists and keeps re-entering prompts, so it needs guarding against ids / steps even more than a one-off outcome.
@@ -139,8 +135,8 @@ def _deterministic_checks(phase: dict, agent_ids: set[str]) -> dict[str, Any]:
             if e.get("condition") and e.get("condition_cleared"):
                 v.append("target_effect 同时施加与解除处境")
         for c in r.get("entity_state_changes") or []:
-            if not str(c.get("new_state") or "").strip():
-                v.append("entity_state_change new_state 为空")
+            if not str(c.get("new_state") or "").strip() and not (c.get("owner_id") or c.get("location_id")):
+                v.append("entity_state_change 未指定状态或位置")
         # Accepted-or-not must line up exactly with whether the errand exists in the world. Ruling "he set
         # off" without placing the errand forks the requester's memory from the world on the spot; ruling
         # "declined" while placing it sends someone on an errand nobody gave.
@@ -152,10 +148,9 @@ def _deterministic_checks(phase: dict, agent_ids: set[str]) -> dict[str, Any]:
                 v.append("判为不接却下了 errand_order(没人托的人上了路)")
         # What was entrusted is privileged: onlookers can see he went over and said a few words, not what
         # was said. Taken regardless of variant, as above: a new variant's text is still the entrusted content and must not leak to onlookers either.
-        observation = str(r.get("observation") or "")
         for line in (t for o in orders for t in _errand_texts(o) if t.strip()):
-            if line in observation:
-                v.append("observation 漏出了交代的内容(privileged)")
+            if any(line in str(observation.get("text") or "") for observation in r.get("observations") or []):
+                v.append("observations 漏出了交代的内容(privileged)")
         for s in r.get("entity_spawns") or []:
             # A nameless thing can't be made (spawn_entity rejects it outright); declaring one that can't be made is a wasted declaration.
             if not str(s.get("name") or "").strip():

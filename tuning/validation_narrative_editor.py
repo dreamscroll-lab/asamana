@@ -2,8 +2,8 @@
 
 Validates the two author-layer paths (the two NARRATIVE_EDITOR LLM calls in engine/narrative_editor.py):
 
-- kind=gate — `_passes_llm_check` (the pacing gate). Deterministic checks: the raw verdict is
-  valid JSON, reason is non-empty (reason-first), inject is a bool, and the briefing/prompt has
+- kind=gate — `_decide_injection` (the pacing gate). Deterministic checks: the raw verdict is
+  valid JSON, reason is non-empty (reason-first), decision matches the parsed branch, and the briefing/prompt has
   no step or id leak. The LLM judge scores pacing judgment quality.
 - kind=plan — `_generate_injection_plan` (event generation). Deterministic checks: a valid event
   comes out (at least one channel), reason/narrative_desc are non-empty, severity/urgency/
@@ -27,6 +27,7 @@ from core.interfaces.llm import LLMProvider, LLMScene, extract_json
 from core.interfaces.severity import Severity
 from core.interfaces.urgency import Urgency
 from core.logging import get_logger
+from engine.narrative_editor import InjectionDecision
 from world.initializer import WorldInitializer
 from tuning.dry_run import isolate_container
 
@@ -48,13 +49,14 @@ def _check_gate(outputs: dict, raw: dict | None) -> list[str]:
     if not isinstance(raw, dict):
         v.append("门原始输出非合法 JSON(extract_json 失败)")
         return v
-    if "inject" not in raw or not isinstance(raw.get("inject"), bool):
-        v.append(f"门缺少合法 inject 布尔字段(得到 {raw.get('inject')!r})")
+    decision = raw.get("decision")
+    if decision not in tuple(InjectionDecision):
+        v.append(f"门缺少合法 decision 字段(得到 {decision!r})")
     reason = str(raw.get("reason", "")).strip()
     if not reason:
         v.append("门缺少 reason(reason-first 契约)")
-    if outputs.get("inject") is None:
-        v.append("门未产出 inject 解析结果")
+    if outputs.get("decision") != decision:
+        v.append("门没有采用模型选择的分支")
     return v
 
 
@@ -79,8 +81,8 @@ def _check_plan(outputs: dict, raw: dict | None) -> list[str]:
     if isinstance(raw, dict) and not str(raw.get("reason", "")).strip():
         v.append("缺少 reason(reason-first lite-CoT 前置字段)")
     bc, msg = plan.get("broadcast"), plan.get("message")
-    if not (bc or msg or plan.get("spawn") or plan.get("alter") or plan.get("destroy")):
-        v.append("事件无任何通道(spawn/alter/destroy/broadcast/message 皆 null)")
+    if not (bc or msg or plan.get("spawn") or plan.get("alter") or plan.get("destroy") or plan.get("alter_agent")):
+        v.append("事件无任何通道(spawn/alter/destroy/alter_agent/broadcast/message 皆 null)")
     if bc:
         sev = _enum_value(bc.get("severity", ""))
         if sev not in _VALID_SEVERITY:
@@ -115,6 +117,11 @@ def _check_leaks(outputs: dict, prompt_text: str, agent_ids: set[str], location_
         texts.append(plan["broadcast"].get("content", ""))
     if plan.get("message"):
         texts.append(plan["message"].get("content", ""))
+    change = plan.get("alter_agent")
+    if change:
+        texts.append(change["observation"])
+        if change["condition"]:
+            texts.append(change["condition"])
     for slot in ("spawn", "alter", "destroy"):
         thing = plan.get(slot) or {}
         texts.extend(str(thing.get(k, "")) for k in ("name", "description", "content", "observation"))

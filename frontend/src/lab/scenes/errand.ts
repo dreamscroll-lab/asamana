@@ -91,7 +91,7 @@ export function buildErrandScenes(places: LabPlaces): LabScene[] {
         // reaches the reader through the feed, never off the figure on the map.
         step({
           states: [who(MO, HOME), who(SHI, FAR)],
-          npcs: [runner(HOME, `回来向${MO.name}回了话`)],
+          npcs: [runner(HOME, `回来向${MO.name}报告了任务情况`)],
           entities: carried(SHI.id, LETTER),
           messages: [
             {

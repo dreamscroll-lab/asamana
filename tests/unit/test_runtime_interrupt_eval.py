@@ -36,7 +36,7 @@ from engine.narrative_editor import NarrativeEditorSettings
 from engine.executors import build_default_registry
 from engine.executors.base import ActionExecutionState
 from engine.message_system import MessageDelivery, MessageSystem
-from engine.runtime import NarrativeRuntime
+from engine.assembly import build_runtime
 from engine.scheduler import AgentScheduler
 from core.interfaces.urgency import Urgency
 from worlds.tiled import TiledWorldConfig
@@ -94,7 +94,8 @@ def _build_runtime(container, world_id: str):
         container.message_provider, world_id=world_id
     )
     broadcast_channel = BroadcastChannel()
-    runtime = NarrativeRuntime(
+    runtime = build_runtime(
+        agents={},
         world_id=world_id,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=60)),
         scheduler=AgentScheduler(),

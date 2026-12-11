@@ -38,7 +38,7 @@ from agent.personality import (
     SoulLayer,
     StateLayer,
 )
-from core.interfaces.action import ActionType, AgentAction, Ref
+from core.interfaces.action import ActionType, AgentAction, ErrandTaskType, Ref
 from core.interfaces.message import Message
 from core.interfaces.perception import (
     Broadcast,
@@ -162,6 +162,14 @@ def _decision_prompt(engine: DecisionEngine, *args, **kwargs) -> str:
 # ---------------------------------------------------------------------------
 # AgentAction post-init coercion
 # ---------------------------------------------------------------------------
+
+
+def test_action_parameters_and_description_share_the_same_intent(container: object) -> None:
+    from agent.decision import _ACTION_SPACE
+
+    prompt = _decision_prompt(_make_engine(container), _make_personality(), _make_packet(), _ACTION_SPACE)
+    constraints = prompt.split("【我被约束的】", 1)[1].split("【", 1)[0]
+    assert "我选择的行动类型、对象和任务参数，必须与 action_description、expected_outcome 表达同一件事" in constraints
 
 
 def test_agent_action_content_is_never_filled_from_its_description() -> None:
@@ -1236,7 +1244,10 @@ def test_the_decision_sees_the_step_before_it_plans_and_sizes_before_it_writes(c
     assert "时间每推进一步是约2小时" in task
     assert "约约" not in system
     schema = system[system.index("【输出】"):]
-    assert schema.index('"selected_index"') < schema.index('"estimated_hours"') < schema.index('"action_description"')
+    assert (
+        schema.index('"selected_index"') < schema.index('"errand_tasks"')
+        < schema.index('"estimated_hours"') < schema.index('"action_description"')
+    )
 
 
 def test_the_pacing_rule_holds_up_no_kind_of_act_as_the_way_to_fill_a_step(container: object) -> None:
@@ -1657,9 +1668,16 @@ def test_the_line_a_runner_carries_is_framed_as_his_own_words(container: object)
         _ACTION_SPACE,
     )
     menu = next(line for line in prompt.splitlines() if "[ERRAND]" in line)
-    assert "原样说出去" in menu            # the words are his to say, not my instructions to him
-    assert "当众" in menu                  # no addressee means a public reading
-    assert "不会打听" in menu              # he can't bring information back; don't send him to ask
+    assert "原样" in menu and "话" in menu
+    assert "指定的人" in menu and "当众" in menu
+    task_format = engine._errand_tasks_format()
+    for kind in ErrandTaskType:
+        assert kind.description in menu
+        assert f"{kind.value} {kind.description}" in task_format
+        assert f'"type":"{kind.value}"' in task_format
+    assert '"announce":true,"message":"<原话>"' in task_format
+    relay_format = next(line for line in task_format.splitlines() if line.strip().startswith("relay "))
+    assert relay_format.index("person_index") < relay_format.index("message")
 
 
 def test_the_runner_list_shown_and_the_list_bound_are_one_list(container: object) -> None:
@@ -1830,8 +1848,8 @@ def test_runners_are_numbered_on_from_the_people_i_can_reach(container: object) 
     talk = _parse(ActionType.TALK, person_indices=[1])
     assert talk is not None and talk.target.acts_on == [Ref.agent("a1")]
 
-    errand = _parse(ActionType.ERRAND, errand_npc_index=2, errand_destination_index=1)
+    errand = _parse(ActionType.ERRAND, errand_npc_index=2, errand_destination_index=1, errand_tasks=[{"type": "look"}])
     assert errand is not None and errand.target.acts_on == [Ref.npc("npc_a")]
-    assert _parse(ActionType.ERRAND, errand_npc_index=1, errand_destination_index=1) is None
+    assert _parse(ActionType.ERRAND, errand_npc_index=1, errand_destination_index=1, errand_tasks=[{"type": "look"}]) is None
     held = _parse(ActionType.PHYSICAL, physical_npc_index=2)
     assert held is not None and held.target.acts_on == [Ref.npc("npc_a")]

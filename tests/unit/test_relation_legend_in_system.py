@@ -76,6 +76,7 @@ async def test_narrated_dialogue() -> None:
     llm = _Capture('{"dialogue":[{"speaker":1,"line":"…"}],"observation":""}')
     ctx = {"relation": _relation(), "about_other": [], "about_topic": [], "recent": []}
     await SocialExecutor(llm, _directory(), seconds_per_step=3600)._llm_full_dialogue(  # noqa: SLF001
+        initiator_held="无", target_held="无",
         initiator=_agent("a1", "李世民", condition=None), target=_agent("a2", "李元吉", condition=None),
         initiator_name="李世民", target_name="李元吉", purpose="逼问东宫往来", expected_outcome="", turns=2,
         initiator_ctx=dict(ctx), target_ctx=dict(ctx), scene="", now_step=24,

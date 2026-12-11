@@ -16,6 +16,7 @@ from interaction.models import (
     AgentView,
     BroadcastSummary,
     EntityPrivateView,
+    EntityTransferView,
     EntityView,
     GraphEdge,
     GraphNode,
@@ -23,6 +24,8 @@ from interaction.models import (
     LocationScope,
     MessageSummary,
     NpcPrivateView,
+    NpcPublicView,
+    NpcSharedView,
     NpcView,
     ObservationSummary,
     ObservedView,
@@ -35,6 +38,25 @@ from interaction.models import (
 )
 
 ME = "agent-me"
+
+
+def test_npc_transfers_respect_actual_place_and_hidden_audience() -> None:
+    public = EntityTransferView("box", "木匣", None, "n1", "hall", None, 0)
+    own = EntityTransferView("letter", "信", "n1", ME, "hall", ("n1", ME), 1)
+    hidden = EntityTransferView("secret", "密件", "n1", "other", "hall", ("n1", "other"), 2)
+    remote = EntityTransferView("remote", "匣", "n1", ME, "yard", None, 3)
+    remote_own = EntityTransferView("remote-own", "信", "n1", ME, "yard", ("n1", ME), 4)
+    view = step_view_for(_step(locations={"hall": LocationScope(
+        location_id="hall", agents=[_body(ME)], npcs=[NpcView(
+            npc_id="n1", public=NpcPublicView(entity_transfers=[public, remote]),
+            shared=NpcSharedView(entity_transfers=[own, hidden, remote_own]),
+            private=NpcPrivateView(outcome="任务经过"),
+        )],
+    )}), ME)
+    npc = view.locations["hall"].npcs[0]
+    assert npc.public.entity_transfers == [public]
+    assert npc.shared.entity_transfers == [own]
+    assert npc.private == NpcPrivateView()
 
 
 def _body(agent_id: str, **private: object) -> AgentView:

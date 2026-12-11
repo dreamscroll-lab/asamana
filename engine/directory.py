@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING
 
 from agent.personality import SoulLayer
 from core.interfaces.directory import DirectoryEntry, WorldDirectory
@@ -16,14 +17,24 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-class LiveWorldDirectory(WorldDirectory):
-    """Per-world identity directory assembled from agents and environment.
+class _AgentSouls(Mapping[str, SoulLayer]):
+    """Read-only view of the souls in the world's current roster."""
 
-    Agent identities are copied at construction (SoulLayer is frozen and the
-    agent roster never grows mid-run). Locations and items are resolved by
-    live delegation to EnvironmentSystem, so entities registered or restored
-    mid-run are visible without invalidation.
-    """
+    def __init__(self, agents: Mapping[str, "Agent"]) -> None:
+        self._agents = agents
+
+    def __getitem__(self, agent_id: str) -> SoulLayer:
+        return self._agents[agent_id].personality.soul
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._agents)
+
+    def __len__(self) -> int:
+        return len(self._agents)
+
+
+class LiveWorldDirectory(WorldDirectory):
+    """Resolve immutable identities against the world's live roster and environment."""
 
     def __init__(
         self,
@@ -31,7 +42,7 @@ class LiveWorldDirectory(WorldDirectory):
         souls: Mapping[str, SoulLayer],
         environment: "EnvironmentSystem",
     ) -> None:
-        self._souls: dict[str, SoulLayer] = dict(souls)
+        self._souls = souls
         self._environment = environment
 
     @classmethod
@@ -41,7 +52,7 @@ class LiveWorldDirectory(WorldDirectory):
         environment: "EnvironmentSystem",
     ) -> "LiveWorldDirectory":
         return cls(
-            souls={agent_id: agent.personality.soul for agent_id, agent in agents.items()},
+            souls=_AgentSouls(agents),
             environment=environment,
         )
 
@@ -61,9 +72,7 @@ class LiveWorldDirectory(WorldDirectory):
         return result
 
     def npc_identity_map(self, npc_ids: Iterable[str]) -> dict[str, NpcIdentity]:
-        """Live delegation, unlike the souls copied at construction: an Npc roster may
-        grow after this directory was built, and a body nobody can name renders as 「某人」
-        in every prompt it appears in."""
+
         result: dict[str, NpcIdentity] = {}
         for npc_id in npc_ids:
             npc = self._environment.get_npc(npc_id)

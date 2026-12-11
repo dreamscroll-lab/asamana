@@ -242,13 +242,13 @@ async def test_world_pressure_distinguishes_no_pressure_from_invalid_pressure(tr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload, adopted", [({"inject": False}, True), ({"inject": True}, True), ({}, False)])
+@pytest.mark.parametrize("payload, adopted", [({"decision": "none"}, True), ({"decision": "event"}, True), ({}, False)])
 async def test_editor_gate_records_no_injection_as_a_valid_answer(traced, payload, adopted) -> None:
     container, sink = traced
     _reply(container, LLMScene.NARRATIVE_EDITOR, payload)
     editor = _narrative_editor(container, router=container.llm_router)
     menu = editor._menu(1, {}, {}, SpaceManager(), ())  # noqa: SLF001
-    await editor._passes_llm_check(_world_time(), "Recent events", menu)  # noqa: SLF001
+    await editor._decide_injection(_world_time(), "Recent events", menu, remaining=0)  # noqa: SLF001
     assert sink.llm_calls[-1].adopted is adopted
 
 

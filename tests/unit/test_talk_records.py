@@ -79,12 +79,16 @@ async def test_the_addressee_s_record_knows_who_came_to_talk() -> None:
     llm = _Capture('{"fact":"f","success":true,"relation":"neutral","why":""}')
     sun, zhao = _agent("a1", "孙七", "女"), _agent("a2", "赵六", "女")
     await _executor(llm, sun, zhao)._memory_summary(  # noqa: SLF001
+        held_at_opening="无",
         agent=sun, other_id="a2", other_name="赵六", transcript="赵六：孙姐。", entity_changes=NO_ENTITY_CHANGE,
         purpose="问分工", is_initiator=False, environment=_env(),
     )
     assert "赵六（女）来找我谈" in llm.user()
     # The purpose is the initiator's own; the addressee knows the talk by what was said.
     assert "问分工" not in llm.user()
+    system = llm.messages[-1][0].content
+    assert "「开口前我手上的东西」只说明我在谈话开始时持有什么" in system
+    assert "只以【东西的实际变化】为准" in system
 
 
 @pytest.mark.asyncio
@@ -106,6 +110,7 @@ async def test_the_addressee_knows_the_topic_stated_up_front_and_nothing_more() 
     sun, zhao = _agent("a1", "孙七", "女"), _agent("a2", "赵六", "女")
     llm = _Capture('{"fact":"f","success":true,"relation":"neutral","why":""}')
     await _executor(llm, sun, zhao)._memory_summary(  # noqa: SLF001
+        held_at_opening="无",
         agent=sun, other_id="a2", other_name="赵六", transcript="赵六：孙姐。", entity_changes=NO_ENTITY_CHANGE,
         purpose="套她的话", talk_topic="问分工", is_initiator=False, environment=_env(),
     )
@@ -194,6 +199,7 @@ async def test_the_relation_legend_comes_before_the_rows_it_explains() -> None:
         ex = _executor(llm, sun, zhao)
         if record == "summary":
             await ex._memory_summary(  # noqa: SLF001
+                held_at_opening="无",
                 agent=sun, other_id="a2", other_name="赵六", transcript="赵六：孙姐。", entity_changes=NO_ENTITY_CHANGE,
                 purpose="问分工", is_initiator=False, environment=env,
             )
@@ -217,6 +223,7 @@ async def test_a_record_without_its_verdict_claims_no_success() -> None:
     sun, zhao = _agent("a1", "孙七", "女"), _agent("a2", "赵六", "女")
     llm = _Capture('{"fact":"我和赵六谈了一场。","relation":"neutral"}')
     summary = await _executor(llm, sun, zhao)._memory_summary(  # noqa: SLF001
+        held_at_opening="无",
         agent=sun, other_id="a2", other_name="赵六", transcript="赵六：孙姐。", entity_changes=NO_ENTITY_CHANGE,
         purpose="问分工", is_initiator=True, environment=_env(),
     )
@@ -232,6 +239,7 @@ async def test_a_record_without_its_fact_is_a_null_step() -> None:
     sun, zhao = _agent("a1", "孙七", "女"), _agent("a2", "赵六", "女")
     llm = _Capture('{"success":true,"relation":"neutral"}')
     summary = await _executor(llm, sun, zhao)._memory_summary(  # noqa: SLF001
+        held_at_opening="无",
         agent=sun, other_id="a2", other_name="赵六", transcript="赵六：孙姐。", entity_changes=NO_ENTITY_CHANGE,
         purpose="问分工", is_initiator=True, environment=_env(),
     )

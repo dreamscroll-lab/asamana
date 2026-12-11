@@ -1,4 +1,4 @@
-"""Reconstruct a browsable audit view from a world's confirmed setup and persisted runtime traces.
+"""Reconstruct a browsable audit view from a world's confirmed setup, committed snapshots and traces.
 
 Auditing is post-hoc and offline: it reads the setup frozen into step 0 plus the ``LLMCallTrace``
 records already persisted in ``data/traces/<world_id>/`` (prompt + response + stage + agent_id +
@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent.definition import AgentDefinition
 from core.interfaces.llm import LLMScene, extract_json_object
 from core.interfaces.trace import BeatKind, LLMCallTrace, stage_sort_key
 from core.interfaces.world_config import WorldConfig
@@ -115,6 +116,38 @@ _TARGET_SLOTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _errand_task_indices(task: dict) -> tuple[tuple[str, str, str], ...]:
+    """Only indices applicable to this task count as its targets."""
+    kind = task.get("type")
+    person = ("person_index", "person_candidates", "person")
+    if kind == "deliver":
+        return (("item_index", "item_candidates", "item"), person)
+    if kind in ("look", "relay"):
+        return (person,)
+    return ()
+
+
+def _named_errand_tasks(extra: dict[str, Any], raw: Any) -> list[dict[str, Any]]:
+    tasks = []
+    for task in raw if isinstance(raw, list) else []:
+        if isinstance(task, dict):
+            named = {key: task.get(key) for key in ("type", "fetch_item_name", "message", "announce")}
+            for slot, menu, field_name in _errand_task_indices(task):
+                if name := _menu_lookup(extra.get(menu), task.get(slot)):
+                    named[field_name] = name
+            tasks.append(named)
+    return tasks
+
+
+def _errand_messages(tasks: Any) -> str | None:
+    if not isinstance(tasks, list):
+        return None
+    return "；".join(
+        str(task["message"]) for task in tasks
+        if isinstance(task, dict) and task.get("type") == "relay" and task.get("message")
+    ) or None
+
+
 def _resolve_targets(extra: dict[str, Any], out: dict) -> str | None:
     """Translate the decision output's index targets into names / locations / things / errand-runners using the candidate maps in extra.
 
@@ -127,16 +160,33 @@ def _resolve_targets(extra: dict[str, Any], out: dict) -> str | None:
         raw = out.get(slot)
         idxs = raw if isinstance(raw, list) else ([] if raw is None else [raw])
         named[slot] = [nm for idx in idxs if (nm := _menu_lookup(extra.get(menu_key), idx))]
-    return _render_targets(named)
+    action_type = _menu_lookup(extra.get("action_menu"), out.get("selected_index"))
+    tasks = out.get("errand_tasks") if action_type in (None, "ERRAND") else None
+    return _render_targets(named, _named_errand_tasks(extra, tasks))
 
 
-def _render_targets(named: dict[str, Any]) -> str | None:
+def _render_targets(named: dict[str, Any], tasks: list[dict] | None = None) -> str | None:
     """Render {slot: [names]} with each slot's prefix; a decision beat's targets come already named."""
     parts: list[str] = []
     for slot, _menu_key, prefix in _TARGET_SLOTS:
+        if tasks and slot in ("errand_item_index", "errand_recipient_index"):
+            continue
         for nm in named.get(slot) or []:
             if f"{prefix}{nm}" not in parts:
                 parts.append(f"{prefix}{nm}")
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        kind, person = task.get("type"), task.get("person")
+        if kind == "look":
+            parts.append(f"查看:{person}" if person else "察看现场")
+        elif kind == "deliver":
+            parts.append(f"送:{task.get('item') or '某物'}→{person or '目的地'}")
+        elif kind == "fetch":
+            parts.append(f"取回:{task.get('fetch_item_name') or '某物'}")
+        elif kind == "relay":
+            audience = person or ("当众" if task.get("announce") else "某人")
+            parts.append(f"传话:{audience}")
     return "、".join(parts) or None
 
 
@@ -206,9 +256,10 @@ class WorldAuditView:
     per_step: dict[int, dict[str, list[StageCall]]]
     world_sequence: list[dict[str, Any]]
     agent_names: dict[str, str]
+    personas: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def cells_at(self, step: int) -> list[tuple[str, str, AgentStepView]]:
-        """Every body present this step → (agent_id, name, its cell).
+        """Members with recorded evidence this step → (agent_id, name, its cell).
 
         All three per-step scopes take their cells from here (mass per character, mams per step ×
         character, the world sequence) rather than each digging through ``per_agent``. With two ways to
@@ -323,8 +374,8 @@ def _fold_beat(s: dict[str, Any], b: StageBeat) -> None:
             "action_type": p.get("action_type"),
             "action_description": p.get("action_description"),
             "expected_outcome": p.get("expected_outcome"),
-            "target": _render_targets(p.get("targets") or {}),
-            "message_content": p.get("message_content"),
+            "target": _render_targets(p.get("targets") or {}, p.get("errand_tasks")),
+            "message_content": _errand_messages(p["errand_tasks"]) if "errand_tasks" in p else p.get("message_content"),
         })
     elif b.kind == BeatKind.INTERRUPT.value:
         s["interrupt"] = {k: p.get(k) for k in ("thought", "interrupt", "doing", "trigger", "self_initiated")}
@@ -395,8 +446,9 @@ def _fold(calls: list[StageCall], agent_name: str, beats: list[StageBeat] | None
                 if c.extra.get(k) is not None:
                     s[k] = c.extra[k]
         elif c.stage == "decision":
+            action_type = _menu_lookup(c.extra.get("action_menu"), out.get("selected_index"))
             _fold_decision(s, c.extra, {
-                "action_type": _menu_lookup(c.extra.get("action_menu"), out.get("selected_index")),
+                "action_type": action_type,
                 "selected_index": out.get("selected_index"),
                 "action_description": out.get("action_description"),
                 "expected_outcome": out.get("expected_outcome"),
@@ -404,7 +456,9 @@ def _fold(calls: list[StageCall], agent_name: str, beats: list[StageBeat] | None
                 "target": _resolve_targets(c.extra, out),  # index → name / location / thing (via the extra candidate maps)
                 # The exact words actually sent (god's-eye). SEND_MESSAGE and ERRAND each have their own slot; to
                 # the audit they're the same thing: which words went out this step.
-                "message_content": out.get("message_content") or out.get("errand_message"),
+                "message_content": (_errand_messages(out["errand_tasks"])
+                                    if action_type == "ERRAND" and "errand_tasks" in out
+                                    else out.get("message_content") or out.get("errand_message")),
             })
         elif c.stage == "action":
             _fold_action(s, c, out, agent_name)
@@ -524,8 +578,8 @@ def _fold_action(s: dict[str, Any], c: StageCall, out: dict, agent_name: str) ->
         _append(s, "results", {**whose, **fields})
 
 
-def _build_init(setup: WorldSetup, world_config: WorldConfig) -> tuple[dict[str, Any], dict[str, str]]:
-    """Assemble the initialization view + an agent_id→name map from the world's confirmed setup.
+def _build_init(setup: WorldSetup, world_config: WorldConfig) -> dict[str, Any]:
+    """Assemble the initialization view from the world's confirmed setup.
 
     The setup frozen into step 0 is the world that ran. Don't read the build's raw LLM responses
     instead: the build normalizes, fills in and drops fields after them (hidden needs get their
@@ -600,7 +654,7 @@ def _build_init(setup: WorldSetup, world_config: WorldConfig) -> tuple[dict[str,
             for d in setup.characters
         ],
     }
-    return init, names
+    return init
 
 
 # ---------------------------------------------------------------------------
@@ -613,53 +667,48 @@ def reconstruct_world(
     setup: WorldSetup,
     world_config: WorldConfig,
     trace_dir: str = "data/traces",
-    steps: list[int] | None = None,
+    members_by_step: dict[int, tuple[str, ...]],
+    definitions: dict[str, AgentDefinition],
 ) -> WorldAuditView:
     """Read a world's traces and reshape them for the audit judges.
 
     ``setup`` / ``world_config`` are the world as confirmed (step 0's setup and the persisted map):
-    the initialization view is built from them. ``steps`` (optional) restricts the single/multi-step
-    views to a subset.
+    the initialization view is built from them. Committed snapshots determine membership;
+    traces supply only the evidence for those members.
     """
+    init = _build_init(setup, world_config)
+    if not members_by_step:
+        return WorldAuditView(world_id=world_id, init=init, per_agent={}, per_step={}, world_sequence=[], agent_names={})
+
     sink = BufferedJsonlTraceSink(base_dir=trace_dir)
-    all_calls = sink.read_calls(world_id)
-
-    init, names = _build_init(setup, world_config)
-
     world_times = {
         s.step: WorldTimeView.from_payload(s.world_time).label
         for s in sink.read_step_summaries(world_id)
     }
-    step_ids = steps if steps is not None else sink.list_steps(world_id)
-    step_set = set(step_ids)
-
-    per_agent: dict[str, AgentTrajectory] = {}
-    per_step: dict[int, dict[str, list[StageCall]]] = {}
-
-    def _trajectory(aid: str) -> AgentTrajectory:
-        traj = per_agent.get(aid)
-        if traj is None:
-            traj = per_agent[aid] = AgentTrajectory(agent_id=aid, name=names.get(aid, aid))
-        return traj
+    per_step: dict[int, dict[str, list[StageCall]]] = {
+        step: {aid: [] for aid in members} for step, members in members_by_step.items()
+    }
+    names = {aid: d.soul.name for aid, d in definitions.items()}
+    per_agent = {aid: AgentTrajectory(agent_id=aid, name=name) for aid, name in names.items()}
 
     # Beats: an agent's go into its cell; a world-level one (an injection landing) into the step's skeleton.
     agent_beats: dict[tuple[str, int], list[StageBeat]] = {}
     injections: dict[int, list[dict[str, Any]]] = {}
     for b in sink.read_beats(world_id):
-        if b.step not in step_set:
+        if b.step not in per_step:
             continue
         if b.agent_id:
+            if b.agent_id not in per_step[b.step]:
+                continue
             agent_beats.setdefault((b.agent_id, b.step), []).append(
                 StageBeat(stage=b.stage, kind=b.beat_kind, payload=b.payload, extra=b.extra or {}))
-            per_step.setdefault(b.step, {}).setdefault(b.agent_id, [])
-            _trajectory(b.agent_id)
         elif b.beat_kind == BeatKind.INJECTION.value:
             injections.setdefault(b.step, []).append(b.payload)
 
-    for c in all_calls:
-        if c.step is None or c.step not in step_set:
+    for c in sink.read_calls(world_id):
+        if c.step not in per_step:
             continue
-        if c.scene == _INTENT_SCENE or not c.agent_id:
+        if c.scene == _INTENT_SCENE or c.agent_id not in per_step[c.step]:
             continue
         sc = StageCall(
             stage=c.stage, scene=c.scene, prompt=c.prompt_messages,
@@ -671,20 +720,16 @@ def reconstruct_world(
         # initiator's agent_id, so the target's fact is missing from its action stage. Fix that in the
         # trace layer, not here. Meanwhile the audit falls back to feedback_action_actual (attached under
         # this agent by the feedback call); once the trace is fixed the fallback stops firing on its own.
-        per_step.setdefault(c.step, {}).setdefault(c.agent_id, []).append(sc)
-        _trajectory(c.agent_id)
+        per_step[c.step][c.agent_id].append(sc)
 
     # Fold each agent's calls into AgentStepViews ordered by step. Arrival order is the true order within
     # a step; stage order is only for aligning the display with the cognition loop, not for inferring what came first.
-    agent_step_calls: dict[str, dict[int, list[StageCall]]] = {}
-    for step, by_agent in per_step.items():
-        for aid, calls in by_agent.items():
-            agent_step_calls.setdefault(aid, {})[step] = calls
-    for aid, by_step in agent_step_calls.items():
-        traj = per_agent[aid]
-        for step in sorted(by_step):
-            arrived = by_step[step]
+    for step, by_agent in sorted(per_step.items()):
+        for aid, arrived in by_agent.items():
             beats = agent_beats.get((aid, step), [])
+            if not arrived and not beats:
+                continue
+            traj = per_agent[aid]
             traj.steps.append(AgentStepView(
                 step=step, world_time=world_times.get(step, ""),
                 calls=sorted(arrived, key=lambda c: stage_sort_key(c.stage)),
@@ -696,7 +741,7 @@ def reconstruct_world(
     # Agents' cells aren't copied here (see cells_at).
     world_sequence = [
         {"step": step, "world_time": world_times.get(step, ""), "injections": injections.get(step, [])}
-        for step in sorted(step_set)
+        for step in sorted(per_step)
     ]
 
     return WorldAuditView(
@@ -706,4 +751,6 @@ def reconstruct_world(
         per_step=per_step,
         world_sequence=world_sequence,
         agent_names=names,
+        personas={aid: {**d.soul_data, "importance": d.tier.value, "long_term_goals": d.long_term_goals}
+                  for aid, d in definitions.items()},
     )

@@ -60,7 +60,10 @@ function ReviewEntry({ id }: { id: string }) {
     api.getWorld(id).then((world) => {
       if (!current) return;
       if (viewerOf(world)) navigate(`/worlds/${id}`, { replace: true });
-      else setMeta(world);
+      else {
+        if (world.confirmed) void loadCast(id, world.epoch).catch(() => {});
+        setMeta(world);
+      }
     }).catch((failure) => { if (current) setError(String(failure)); });
     return () => { current = false; };
   }, [id, navigate]);

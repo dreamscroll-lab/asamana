@@ -14,6 +14,7 @@ const table = worldTable((worldId: string) => api.agents(worldId), (identity) =>
 
 export const loadCast = table.load;
 export const reloadCast = table.reload;
+export const ensureCast = table.ensure;
 
 export function useCast(worldId: string): CastState {
   const { status, table: cast, error } = table.useTable(worldId);

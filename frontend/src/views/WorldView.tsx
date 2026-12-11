@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useNavigate, useOutletContext, useParams } from "react-router-dom";
 
 import type { ShellContext } from "../App";
@@ -18,7 +18,7 @@ import NarrativeStep from "../components/narrative/NarrativeStep";
 import RelationshipGraph from "../components/RelationshipGraph";
 import WorldClock from "../components/WorldClock";
 import { useNpcs, loadNpcs } from "../lib/npcs";
-import { useCast } from "../lib/cast";
+import { ensureCast, loadCast, useCast } from "../lib/cast";
 import { usePlaces } from "../lib/places";
 import { indexStep } from "../lib/step";
 import { viewerOf } from "../lib/viewer";
@@ -60,7 +60,10 @@ function WorldEntry({ id }: { id: string }) {
     api.getWorld(id).then((world) => {
       if (!current) return;
       if (!world.confirmed) navigate(`/worlds/${id}/review`, { replace: true });
-      else setMeta(world);
+      else {
+        void loadCast(id, world.epoch).catch(() => {});
+        setMeta(world);
+      }
     }).catch((failure) => { if (current) setError(String(failure)); });
     return () => { current = false; };
   }, [id, navigate, loads]);
@@ -115,7 +118,7 @@ function WorldObservation({ id, initialMeta, onReload }: { id: string; initialMe
   // follow starts off: selecting is emphasis, not a camera act, and following by default
   // would re-center every frame and undo any drag. Follow is an opt-in via the 🎥 button,
   // and a manual pan/zoom releases it (the scene calls onFocusChange).
-  const [focus, setFocus] = useState<MapFocus>({ agents: [], place: null, follow: false });
+  const [requestedFocus, setFocus] = useState<MapFocus>({ agents: [], place: null, follow: false });
   const selectOne = (agentId: string) => setFocus((f) => ({ ...f, agents: [agentId], place: null }));
   const handleMapSelect = (t: MapSelect) => {
     setFocus((f) => {
@@ -165,7 +168,13 @@ function WorldObservation({ id, initialMeta, onReload }: { id: string; initialMe
     togglePlay,
   } = useStepPlayer(id, mode, graphOpen || bodyOpen); // the chart reads ties off the graph
 
-  const liveAgents = displayStep ? indexStep(displayStep).agents : undefined;
+  const stepIndex = displayStep ? indexStep(displayStep) : null;
+  const liveAgents = stepIndex?.agents;
+  const focus = useMemo(() => {
+    if (!stepIndex) return requestedFocus;
+    const visible = requestedFocus.agents.filter((aid) => Object.hasOwn(stepIndex.agents, aid) || stepIndex.npcs.some((npc) => npc.npc_id === aid));
+    return visible.length === requestedFocus.agents.length ? requestedFocus : { ...requestedFocus, agents: visible };
+  }, [requestedFocus, stepIndex]);
   const agents = liveAgents ? Object.values(liveAgents) : [];
   const isBusy = ["running", "paused", "stopping"].includes(runState ?? "");
 
@@ -192,7 +201,10 @@ function WorldObservation({ id, initialMeta, onReload }: { id: string; initialMe
       }
       else if (frame.type === "actor_turn") setTurn(frame.data);
       else if (frame.type === "actor_entry") setThread((t) => mergeEntries(t, [frame.data]));
-      else onLiveStep(frame.data);
+      else {
+        void ensureCast(id, Object.keys(indexStep(frame.data).agents)).catch(() => {});
+        onLiveStep(frame.data);
+      }
     };
     const socket = new WorldSocket(
       id,

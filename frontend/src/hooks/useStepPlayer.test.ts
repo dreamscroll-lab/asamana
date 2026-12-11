@@ -48,6 +48,7 @@ const step = (number: number) => ({ step: number } as StepView);
 
 let mode: "live" | "playback";
 let controls: StepPlayerControls;
+let graphActive = false;
 
 function render(): void {
   let attempts = 0;
@@ -55,7 +56,7 @@ function render(): void {
     if (++attempts > 30) throw new Error("Hook did not settle");
     hooks.dirty = false;
     hooks.cursor = 0;
-    controls = useStepPlayer("world", mode, false);
+    controls = useStepPlayer("world", mode, graphActive);
     const effects = hooks.pending.splice(0);
     effects.forEach((effect) => effect());
   } while (hooks.dirty);
@@ -75,6 +76,7 @@ beforeEach(() => {
   hooks.dirty = false;
   vi.resetAllMocks();
   mode = "live";
+  graphActive = false;
 });
 
 describe("step playback consistency", () => {
@@ -103,6 +105,26 @@ describe("step playback consistency", () => {
 
     expect(controls.playing).toBe(true);
     expect(controls.pbIndex).toBe(1);
+  });
+
+  it("hides the later graph while seeking to a step before a character arrived", async () => {
+    mode = "playback";
+    graphActive = true;
+    vi.mocked(api.listSteps).mockResolvedValue([0, 1]);
+    vi.mocked(api.getStep).mockImplementation(async (_id, n) => step(n));
+    const later = { nodes: [{ id: "new", is_main_character: false }], edges: [] };
+    vi.mocked(api.graph).mockImplementation((_id, n) => n === 1
+      ? Promise.resolve(later) : new Promise(() => {}));
+    render();
+    await flush();
+    await flush();
+    await flush();
+    expect(controls.graph).toEqual(later);
+    controls.goTo(0);
+    render();
+    await flush();
+    expect(controls.displayStep?.step).toBe(0);
+    expect(controls.graph).toBeNull();
   });
 
   it("tells the story as steps arrive and releases consumed snapshots", () => {

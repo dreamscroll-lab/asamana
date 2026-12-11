@@ -15,13 +15,13 @@ import pathlib
 
 import pytest
 
-from core.interfaces.action import ActionTarget, KIND_NPC, Ref
+from core.interfaces.action import ActionTarget, ErrandTaskType, KIND_NPC, Ref
 from core.interfaces.message import Message
 from core.interfaces.perception import (
     LocationView, NpcIdentity, PerceivedIdentity, PerceivedNpc, SpatialPerception,
 )
 from engine.environment import EnvironmentSystem
-from core.interfaces.entity import Npc
+from core.interfaces.entity import Npc, WorldEntity, WorldEntityType
 from core.interfaces.place import Place
 from tests.unit.env_state import restore, saved
 from tests.unit.world_setups import make_npc
@@ -95,7 +95,7 @@ def test_binding_never_puts_one_where_arbitration_would_look_for_an_agent() -> N
     from agent.decision import _bind_errand, _Slots
 
     slots = _Slots(
-        payload={"errand_npc_index": 1, "errand_destination_index": 1},
+        payload={"errand_npc_index": 1, "errand_destination_index": 1, "errand_tasks": [{"type": "look"}]},
         packet=_packet(),
         visible_ids=[], roster_ids=[], reachable_ids=["gate"],
         entity_ids=[], entity_types={}, entity_holders={}, npc_ids=["npc_x"], npc_start=1,
@@ -118,27 +118,37 @@ def test_the_thing_it_carries_is_numbered_off_the_list_that_was_printed() -> Non
     """
     from agent.decision import _bind_errand, _Slots
 
-    def _bind(index: int):
+    env = _env()
+    env.register_entity(WorldEntity("gate_key", "钥匙", WorldEntityType.ITEM, presence_ref="gate"))
+
+    def _bind(*tasks: dict):
         return _bind_errand(_Slots(
             payload={
                 "errand_npc_index": 2, "errand_destination_index": 1,
-                "errand_item_index": index, "errand_recipient_index": 1,
+                "errand_tasks": list(tasks),
             },
             packet=_packet(),
             visible_ids=[], roster_ids=["a2"], reachable_ids=["gate"],
             # Three items in the printed list; only the second is in my hand.
             entity_ids=["floor_lamp", "my_letter", "his_seal"],
             entity_types={}, entity_holders={}, npc_ids=["npc_x"], npc_start=2, own_item_ids=["my_letter"],
+            all_live_entities=env.all_live_entities,
         ))
 
-    bound = _bind(2)                      # the second printed item = the letter in my hand
+    deliver = {"type": "deliver", "item_index": 2, "person_index": 1}
+    fetch = {"type": "fetch", "fetch_item_name": "钥匙"}
+    bound = _bind(deliver, fetch)
     assert bound is not None
-    assert bound.errand.item_id == "my_letter"
-
-    # Choosing an item not in hand → reject the whole step; don't silently degrade to an errand
-    # carrying nothing.
-    assert _bind(1) is None
-    assert _bind(3) is None
+    first, second = bound.errand.tasks
+    assert (first.type, first.item_id, first.person_id) == (ErrandTaskType.DELIVER, "my_letter", "a2")
+    assert (second.type, second.item_id, second.fetch_item_name) == (ErrandTaskType.FETCH, "gate_key", "钥匙")
+    assert _bind({**deliver, "item_index": 1}) is None
+    assert _bind({**deliver, "item_index": 3}) is None
+    assert _bind(fetch, fetch) is None
+    assert _bind(deliver, {**deliver, "person_index": 99}) is None
+    assert _bind() is None
+    assert _bind(*[{"type": "look"}] * 5) is None
+    assert _bind({"type": "invented"}) is None
 
 
 def test_a_kinded_ref_does_not_answer_to_the_people_helpers() -> None:
@@ -188,7 +198,7 @@ def test_the_read_model_does_not_call_one_an_agent() -> None:
     assert list(npcs(view)) == [npc_id]
     where, seen = npcs(view)[npc_id]
     assert where == "hall"
-    assert set(asdict(seen)) == {"npc_id", "public", "private"}
+    assert set(asdict(seen)) == {"npc_id", "public", "shared", "private"}
 
 
 def test_the_code_layer_tier_never_crosses_into_the_narrative_layer() -> None:
@@ -554,15 +564,7 @@ def test_one_criterion_decides_whether_a_sender_is_someone() -> None:
     assert not hits, "发信人判别另立了判据:\n" + "\n".join(hits)
 
 
-def test_a_word_with_no_audience_is_not_shouted_but_kept_as_the_briefing() -> None:
-    """Spoken words need listeners, via the same two channels as SEND_MESSAGE: a named recipient,
-    or errand_announce.
-
-    With neither, the words are the instructions given when sending the errand, so they become
-    ``ErrandOrder.brief``, never ``message``. Don't infer a public shout from an empty recipient: the
-    sender can't see who's at the destination, and the briefing often must stay private. The flag
-    is consumed in decide; downstream, a message always has a real listener.
-    """
+def test_a_relay_requires_an_explicit_audience() -> None:
     from agent.decision import _bind_errand, _Slots
 
     def _bind(**extra):
@@ -574,22 +576,12 @@ def test_a_word_with_no_audience_is_not_shouted_but_kept_as_the_briefing() -> No
             own_item_ids=[],
         ))
 
-    # No listener: the words aren't spoken, but they don't vanish either; they become the brief
-    briefing = _bind(errand_message="你去东宫外头转一圈，回来报我")
-    assert briefing.errand.message == ""
-    assert briefing.errand.brief == "你去东宫外头转一圈，回来报我"
-    assert briefing.description_suffix == "（我指派任务时交代：你去东宫外头转一圈，回来报我）"
-    # Stored as written; only where it is embedded does its closing mark go
-    ended = _bind(errand_message="你去东宫看看。")
-    assert ended.errand.brief == "你去东宫看看。"
-    assert ended.description_suffix == "（我指派任务时交代：你去东宫看看）"
+    def relay(**params: object):
+        return _bind(errand_tasks=[{"type": "relay", "message": "请来一趟", **params}])
 
-    # A named recipient: said only to him
-    direct = _bind(errand_recipient_index=1, errand_message="殿下召见")
-    assert (direct.errand.message, direct.errand.recipient_id) == ("殿下召见", "a2")
-    assert direct.description_suffix == "" and direct.errand.brief == ""
-
-    # Declared public: announced aloud, no recipient needed
-    public = _bind(errand_announce=True, errand_message="城门今夜不开")
-    assert (public.errand.message, public.errand.recipient_id) == ("城门今夜不开", "")
-    assert public.description_suffix == "" and public.errand.brief == ""
+    assert relay() is None
+    assert relay(person_index=99) is None
+    assert relay(person_index=1, announce=True) is None
+    assert relay(person_index=1).errand.tasks[0].person_id == "a2"
+    public, = relay(announce=True).errand.tasks
+    assert (public.message, public.person_id) == ("请来一趟", "")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Set
 from copy import deepcopy
 from typing import Any
 
@@ -21,10 +22,11 @@ class DryRunVectorStore(VectorStoreProvider):
         self._shadow = InMemoryVectorStore()
         self._hidden: dict[str, set[str]] = {}
         self._payloads: dict[tuple[str, str], dict[str, Any]] = {}
-        self._deleted_worlds: set[str] = set()
+        self._retained_collections: dict[str, set[str]] = {}
 
-    def _world_deleted(self, collection: str) -> bool:
-        return collection.partition(":")[0] in self._deleted_worlds
+    def _baseline_visible(self, collection: str) -> bool:
+        retained = self._retained_collections.get(collection.partition(":")[0])
+        return retained is None or collection in retained
 
     async def upsert(
         self, collection: str, id: str, dense_vector: list[float],
@@ -46,10 +48,10 @@ class DryRunVectorStore(VectorStoreProvider):
             # A changed payload can enter or leave the filter independently of its stored vector.
             baseline_filters = None
             baseline_limit = len(await self._baseline.list_all(collection))
-        baseline = [] if self._world_deleted(collection) else await self._baseline.search(
+        baseline = await self._baseline.search(
             collection, dense_vector, sparse_vector, top_k=baseline_limit,
             filters=baseline_filters, dense_weight=dense_weight, sparse_weight=sparse_weight,
-        )
+        ) if self._baseline_visible(collection) else []
         results = [self._view(collection, r) for r in baseline if r.id not in hidden]
         results = [r for r in results if matches_filters(r.payload, filters)]
         results.extend(await self._shadow.search(
@@ -78,7 +80,7 @@ class DryRunVectorStore(VectorStoreProvider):
 
     async def list_all(self, collection: str) -> list[SearchResult]:
         hidden = self._hidden.get(collection, set())
-        baseline = [] if self._world_deleted(collection) else await self._baseline.list_all(collection)
+        baseline = await self._baseline.list_all(collection) if self._baseline_visible(collection) else []
         return [self._view(collection, r) for r in baseline if r.id not in hidden] + deepcopy(
             await self._shadow.list_all(collection)
         )
@@ -86,9 +88,10 @@ class DryRunVectorStore(VectorStoreProvider):
     async def create_collection(self, collection: str, dimension: int) -> None:
         await self._shadow.create_collection(collection, dimension)
 
-    async def delete_world(self, world_id: str) -> None:
-        self._deleted_worlds.add(world_id)
-        await self._shadow.delete_world(world_id)
+    async def prune_world_collections(self, world_id: str, *, keep: Set[str]) -> None:
+        retained = self._retained_collections.setdefault(world_id, set(keep))
+        retained.intersection_update(keep)
+        await self._shadow.prune_world_collections(world_id, keep=keep)
 
 
 async def isolate_container(container: Container, world_id: str) -> Container:

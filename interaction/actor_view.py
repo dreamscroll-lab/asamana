@@ -54,7 +54,7 @@ def step_view_for(view: StepView, viewer_id: str) -> StepView:
             locations[place_id] = replace(
                 scope,
                 agents=[_agent(a, viewer_id) for a in scope.agents],
-                npcs=[_npc(n) for n in scope.npcs],
+                npcs=[_npc(n, viewer_id, place_id) for n in scope.npcs],
                 entities=_public_side({eid: e for eid, e in scope.entities.items() if e.is_public}),
                 events=_seen_here(scope.events, viewer_id),
             )
@@ -169,10 +169,25 @@ def _agent(agent: AgentView, viewer_id: str) -> AgentView:
     )
 
 
-def _npc(npc: NpcView) -> NpcView:
+def _npc(npc: NpcView, viewer_id: str, location_id: str) -> NpcView:
     return replace(
         npc,
-        public=replace(npc.public, carrying=_public_side(npc.public.carrying)),
+        public=replace(
+            npc.public,
+            carrying=_public_side(npc.public.carrying),
+            entity_transfers=[
+                transfer for transfer in npc.public.entity_transfers
+                if transfer.location_id == location_id
+            ],
+        ),
+        shared=replace(
+            npc.shared,
+            entity_transfers=[
+                transfer for transfer in npc.shared.entity_transfers
+                if transfer.location_id == location_id
+                and transfer.audience is not None and viewer_id in transfer.audience
+            ],
+        ),
         private=NpcPrivateView(),
     )
 

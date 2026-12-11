@@ -20,10 +20,11 @@ from pathlib import Path
 from core.interfaces.action import EntitySpawn, EntityStateChange
 from engine.clock import WorldTime, WorldTimeConfig
 from engine.environment import EnvironmentSystem
-from core.interfaces.entity import EntityPresence, WorldEntity, WorldEntityType
+from core.interfaces.entity import EntityPresence, WorldEntity, WorldEntityType, takeable_item_ids_named
 from core.interfaces.place import Place
 from core.text import slugify
 from tests.unit.env_state import restore, saved
+from tests.unit.world_setups import make_npc
 
 
 def _location(entity_id: str, name: str) -> Place:
@@ -74,6 +75,88 @@ def test_pickup_binds_to_holder_and_clears_location() -> None:
     assert [e.entity_id for e in env.get_items_of("a1")] == ["sword"]
     # A held item is not "at" the location any more.
     assert env.get_items_at("hall") == []
+
+
+def test_npc_transfer_facts_capture_actual_ownership_and_reset_at_step_boundary() -> None:
+    env = _env_with_hall()
+    env.spawn_npc(make_npc("信使"), location_id="hall")
+    npc_id = env.all_npcs()[0].npc_id
+    env.place_agent(agent_id="issuer", location_id="hall")
+    env.register_entity(_item("box", "木匣", "hall"))
+    env.change_entity_state(EntityStateChange(entity_id="box", owner_id=npc_id), doer_id=npc_id)
+    env.change_entity_state(EntityStateChange(entity_id="box", owner_id="issuer"), doer_id=npc_id)
+    env.change_entity_state(EntityStateChange(entity_id="box", owner_id=npc_id), doer_id="issuer")
+    env.change_entity_state(EntityStateChange(entity_id="box", location_id="hall"), doer_id=npc_id)
+    facts = env.world_state()["npcs"][npc_id]["entity_transfers"]
+    assert [(f["from_owner_id"], f["to_owner_id"]) for f in facts] == [
+        (None, npc_id), (npc_id, "issuer"), ("issuer", npc_id), (npc_id, None),
+    ]
+    assert all(f["location_id"] == "hall" and f["audience"] is None for f in facts)
+    payload = saved(env)
+    resumed = _env_with_hall()
+    restore(resumed, payload)
+    assert resumed.world_state()["npcs"][npc_id]["entity_transfers"] == []
+    assert payload["npcs"][npc_id]["entity_transfers"] == facts
+    env.begin_step(step=2, world_time=WorldTime.from_step(2, WorldTimeConfig()))
+    assert env.world_state()["npcs"][npc_id]["entity_transfers"] == []
+
+
+def test_hidden_handover_audience_excludes_bystanders_and_ignores_non_transfers() -> None:
+    env = _env_with_hall()
+    env.spawn_npc(make_npc("信使"), location_id="hall")
+    npc_id = env.all_npcs()[0].npc_id
+    env.place_agent(agent_id="issuer", location_id="hall")
+    env.register_entity(WorldEntity(
+        "letter", "密信", WorldEntityType.ITEM, presence=EntityPresence.HELD,
+        presence_ref="issuer", is_public=False,
+    ))
+    env.change_entity_state(EntityStateChange(entity_id="letter", owner_id=npc_id), doer_id="issuer")
+    env.change_entity_state(EntityStateChange(entity_id="letter", owner_id=npc_id), doer_id=npc_id)
+    env.change_entity_state(EntityStateChange(entity_id="letter", new_state="opened"), doer_id=npc_id)
+    env.change_entity_state(EntityStateChange(entity_id="letter", destroyed=True), doer_id=npc_id)
+    facts = env.world_state()["npcs"][npc_id]["entity_transfers"]
+    assert len(facts) == 1
+    assert facts[0]["audience"] == ("issuer", npc_id)
+    assert set(facts[0]) == {"entity_id", "name", "from_owner_id", "to_owner_id", "location_id", "audience"}
+
+
+def test_transfer_location_does_not_follow_npc_later_in_the_step() -> None:
+    env = _env_with_hall()
+    env.space.register_place(_location("yard", "院落"))
+    env.spawn_npc(make_npc("信使"), location_id="hall")
+    npc_id = env.all_npcs()[0].npc_id
+    env.place_agent(agent_id="issuer", location_id="hall")
+    env.register_entity(WorldEntity(
+        "box", "木匣", WorldEntityType.ITEM, presence=EntityPresence.HELD, presence_ref=npc_id,
+    ))
+    env.change_entity_state(EntityStateChange(entity_id="box", owner_id="issuer"), doer_id="issuer")
+    env.move_body(body_id=npc_id, location_id="yard")
+    record = env.world_state()["npcs"][npc_id]
+    assert record["location_id"] == "yard"
+    assert record["entity_transfers"][0]["location_id"] == "hall"
+
+
+def test_takeable_item_match_filters_the_complete_live_inventory() -> None:
+    env = _env_with_hall()
+    env.register_entity(WorldEntity("ground", "木匣", WorldEntityType.ITEM, presence_ref="hall"))
+    env.register_entity(WorldEntity("fixed", "木匣", WorldEntityType.LANDMARK, presence_ref="hall"))
+    env.register_entity(WorldEntity(
+        "hidden", "木匣", WorldEntityType.ITEM, presence_ref="hall", is_public=False,
+    ))
+    env.register_entity(WorldEntity(
+        "held", "木匣", WorldEntityType.ITEM, presence=EntityPresence.HELD, presence_ref="a1",
+    ))
+    env.register_entity(WorldEntity("far", "木匣", WorldEntityType.ITEM, presence_ref="yard"))
+    env.register_entity(WorldEntity(
+        "destroyed", "木匣", WorldEntityType.ITEM, presence=EntityPresence.DESTROYED,
+    ))
+
+    entities = env.all_live_entities()
+    assert {item.entity_id for item in entities} == {"ground", "fixed", "hidden", "held", "far"}
+    assert takeable_item_ids_named(entities, "木匣", "hall") == ("ground",)
+    assert takeable_item_ids_named(entities, "木匣", "yard") == ("far",)
+    assert takeable_item_ids_named(entities, "木匣", "missing") == ()
+    assert takeable_item_ids_named(entities, "布袋", "hall") == ()
 
 
 def test_drop_returns_item_to_location() -> None:
@@ -405,7 +488,10 @@ def test_a_placed_thing_announces_itself_where_it_lands() -> None:
 _ENTITY_FIELDS = frozenset(f.name for f in dataclasses.fields(WorldEntity))
 _WRITE_OWNER = Path("engine/environment.py")
 # Same field name but not an entity: ``NeedType.__new__`` sets description on enum members.
-_NOT_ENTITIES = {(Path("agent/need.py"), "obj.description")}
+_NOT_ENTITIES = {
+    (Path("agent/need.py"), "obj.description"),
+    (Path("engine/runtime.py"), "agent.created_step"),
+}
 
 
 def _entity_field_writes(source: str) -> list[str]:

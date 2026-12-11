@@ -8,6 +8,7 @@ import pytest
 from providers.assembly import build_container
 from interaction.application import NarrativeApplication
 from core.interfaces.llm import LLMMessage, LLMProvider, LLMResponse, LLMRouter, LLMScene
+from engine.clock import DEFAULT_HOURS_PER_STEP, MAX_HOURS_PER_STEP, MIN_HOURS_PER_STEP
 from providers.llm.mock import MockLLMProvider
 from world.builder import _canonicalize_agent_locations, _canonicalize_seed_locations, _purge_orphan_references
 from world.builders.agent_generator import AgentGenerator
@@ -480,6 +481,19 @@ async def test_agent_generator_schema_does_not_ask_to_echo_identity() -> None:
         assert definition.agent_id != "agent-typo"
 
 
+def test_runtime_persona_requests_only_missing_identity_and_an_initial_location() -> None:
+    import json
+
+    from world.character_introduction import _SYSTEM as runtime_prompt
+
+    schema = json.loads(runtime_prompt.splitlines()[-1])
+    assert list(schema)[0] == "reason"
+    assert {"role", "age", "gender", "secret", "location_index"} <= schema.keys()
+    assert "name" not in schema
+    assert "登场" not in runtime_prompt
+    assert "结合人物身份和当前处境" in schema["location_index"]
+
+
 @pytest.mark.asyncio
 async def test_agent_generator_prompt_splits_need_weight_from_intensity() -> None:
     """initial_needs guidance must separate weight (identity/lifetime) from intensity
@@ -752,15 +766,24 @@ def test_the_analyzer_is_not_shown_the_map_s_own_name() -> None:
     assert "大唐" in prompt and "classical_cn" in prompt and "start_hour" in prompt
 
 
+def test_step_duration_prompt_uses_the_authoring_range() -> None:
+    router = LLMRouter({scene: MockLLMProvider(fixed_response="{}") for scene in LLMScene})
+    system, _ = ThemeAnalyzer(router)._build_prompt("any theme", {})
+    authoring_range = f"整数 {MIN_HOURS_PER_STEP}-{MAX_HOURS_PER_STEP}"
+    constraints, output = system.split("【输出】", 1)
+    assert authoring_range in constraints
+    assert authoring_range in output
+
+
 @pytest.mark.parametrize(
     ("authored_hours", "expected_hours"),
     [
-        (6, 6),        # accept the given value
-        (24, 24),      # the upper bound itself is valid
-        (None, 2),     # missing field → default 2 hours
-        (0, 2),        # below the lower bound → default (not clamped to 1)
-        (48, 2),       # above the upper bound → default (not clamped to 24)
-        ("两小时", 2),  # wrong type → default
+        (MIN_HOURS_PER_STEP, MIN_HOURS_PER_STEP),
+        (MAX_HOURS_PER_STEP, MAX_HOURS_PER_STEP),
+        (None, DEFAULT_HOURS_PER_STEP),
+        (MIN_HOURS_PER_STEP - 1, DEFAULT_HOURS_PER_STEP),
+        (MAX_HOURS_PER_STEP + 1, DEFAULT_HOURS_PER_STEP),
+        ("两小时", DEFAULT_HOURS_PER_STEP),
     ],
 )
 def test_step_duration_is_authored_in_hours_and_stored_in_seconds(
@@ -1047,7 +1070,7 @@ def test_the_mindless_tier_is_named_by_appellation_not_by_person():
 @pytest.mark.asyncio
 async def test_agent_generator_warns_when_traits_or_values_missing(container, caplog) -> None:
     """Missing core_traits/core_values: no retry, left empty, one warning per character."""
-    with caplog.at_level("WARNING", logger="world.builders.agent_generator"):
+    with caplog.at_level("WARNING", logger="world.persona"):
         definitions = await AgentGenerator(container.llm_router).generate(_analysis())
 
     assert all(not d.soul.core_traits and not d.soul.core_values for d in definitions)

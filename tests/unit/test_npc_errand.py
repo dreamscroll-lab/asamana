@@ -2,8 +2,7 @@
 running.
 
 This file tests two things: the single ``ErrandExecutor`` ruling (accept or not) and the
-deterministic progress ``NpcRunner`` makes afterwards (walk, do, look, return, report). Nothing is
-discretionary after the ruling, so apart from that one LLM call everything can be asserted exactly.
+deterministic progress ``NpcRunner`` makes afterwards (walk, look, act, return, report).
 """
 
 from __future__ import annotations
@@ -11,10 +10,11 @@ from __future__ import annotations
 import pytest
 
 from core.interfaces.action import (
-    ActionTarget, ActionType, AgentAction, ErrandOrder, Ref,
+    ActionTarget, ActionType, AgentAction, EntityStateChange, ErrandOrder, ErrandTask, ErrandTaskType, Ref,
 )
 from core.interfaces.condition import BodyCondition
 from core.interfaces.llm import LLMResponse
+from core.interfaces.message import Message
 from engine.clock import WorldTime, WorldTimeConfig
 from engine.directory import LiveWorldDirectory
 from engine.environment import EnvironmentSystem
@@ -111,7 +111,7 @@ async def test_a_tool_body_is_told_and_it_goes() -> None:
     """Sending an NPC needs no adjudication: it has no will and no skill to judge.
 
     This path makes no LLM calls. All three viewpoint channels come from templates (they derive
-    entirely from the four axes and the names), and for observation a template is safer than an LLM:
+    entirely from the order and the names), and for observation a template is safer than an LLM:
     the instructions are privileged, and a fixed template can't leak them.
     """
     env = _world()
@@ -119,7 +119,7 @@ async def test_a_tool_body_is_told_and_it_goes() -> None:
     env.place_agent(agent_id="a1", location_id="hall")
     env.place_agent(agent_id="a2", location_id="gate")
 
-    order = ErrandOrder(npc_id, "gate", recipient_id="a2", message="今夜勿出")
+    order = ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.RELAY, person_id="a2", message="今夜勿出"),))
     result = (await _run_errand(env, order, doer_id="a1"))[0]
 
     assert result.succeeded is True
@@ -321,7 +321,7 @@ async def test_going_to_look_and_coming_back_to_say_so() -> None:
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
     runner, messages = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
 
     await runner.advance(1)
     # Two steps of walking per step gets him straight there, and he does the task on arrival: looks,
@@ -391,7 +391,7 @@ async def test_it_brings_back_what_it_could_see_and_nothing_more() -> None:
     env.register_entity(hidden)
 
     runner, messages = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
     await _run_full_errand(runner)
 
     report = (await messages.collect(step=4))[0].content
@@ -402,9 +402,7 @@ async def test_it_brings_back_what_it_could_see_and_nothing_more() -> None:
 
 
 @pytest.mark.asyncio
-async def test_one_addressing_axis_carries_both_the_thing_and_the_word() -> None:
-    """With a person named, both the item and the message go to that same person: "who" is one
-    addressing axis, not two optional objects."""
+async def test_a_delivery_and_a_relay_can_address_the_same_person() -> None:
     env = _world()
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
@@ -415,7 +413,10 @@ async def test_one_addressing_axis_carries_both_the_thing_and_the_word() -> None
     ))
     runner, messages = _runner(env)
     env.assign_errand(
-        ErrandOrder(npc_id, "gate", item_id="letter", recipient_id="a2", message="今夜勿出"),
+        ErrandOrder(npc_id, "gate", tasks=(
+            ErrandTask(ErrandTaskType.DELIVER, item_id="letter", person_id="a2"),
+            ErrandTask(ErrandTaskType.RELAY, person_id="a2", message="今夜勿出"),
+        )),
         requester_id="a1",
     )
     await _run_full_errand(runner)
@@ -429,14 +430,8 @@ async def test_one_addressing_axis_carries_both_the_thing_and_the_word() -> None
 
 
 @pytest.mark.asyncio
-async def test_with_nobody_named_both_fall_to_the_place() -> None:
-    """With no person named, the same axis puts both on the location: the item is left there,
-    the message announced there.
-
-    Announcing uses the ``recipients=None + location_scope`` cell of MessageSystem's delivery matrix
-    (a location broadcast), not a new mechanism; whether the addressing axis is filled decides the
-    cell.
-    """
+async def test_a_ground_delivery_and_public_relay_share_a_destination() -> None:
+    """A delivery without a recipient lands on the ground; a public relay reaches local listeners."""
     env = _world()
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
@@ -447,7 +442,10 @@ async def test_with_nobody_named_both_fall_to_the_place() -> None:
     ))
     runner, messages = _runner(env, souls={"a2": SoulLayer(name="阿石", gender="男", age=27)})
     env.assign_errand(
-        ErrandOrder(npc_id, "gate", item_id="letter", message="城门今夜不开"),
+        ErrandOrder(npc_id, "gate", tasks=(
+            ErrandTask(ErrandTaskType.DELIVER, item_id="letter"),
+            ErrandTask(ErrandTaskType.RELAY, message="城门今夜不开"),
+        )),
         requester_id="a1",
     )
     await _run_full_errand(runner)
@@ -473,7 +471,7 @@ async def test_a_shout_into_an_empty_place_comes_back_as_one() -> None:
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")          # nobody at all at the gate
     runner, messages = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", message="城门今夜不开"), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.RELAY, message="城门今夜不开"),)), requester_id="a1")
     await _run_full_errand(runner)
 
     posted = await messages.collect(step=4)
@@ -494,7 +492,7 @@ async def test_a_shout_that_landed_names_who_heard_it() -> None:
     env.place_agent(agent_id="a1", location_id="hall")
     env.place_agent(agent_id="a2", location_id="gate")
     runner, messages = _runner(env, souls={"a2": SoulLayer(name="阿石", gender="男", age=27)})
-    env.assign_errand(ErrandOrder(npc_id, "gate", message="城门今夜不开"), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.RELAY, message="城门今夜不开"),)), requester_id="a1")
     await _run_full_errand(runner)
 
     report = [
@@ -516,7 +514,7 @@ async def test_the_one_who_dictated_it_does_not_hear_it_shouted_back() -> None:
     env.place_agent(agent_id="a1", location_id="hall")
     env.place_agent(agent_id="a3", location_id="gate")
     runner, messages = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", message="城门今夜不开"), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.RELAY, message="城门今夜不开"),)), requester_id="a1")
     await runner.advance(1)                              # reaches gate and announces the same step
     env.move_body(body_id="a1", location_id="gate")      # he has arrived there too
 
@@ -531,19 +529,19 @@ async def test_the_one_who_dictated_it_does_not_hear_it_shouted_back() -> None:
 async def test_naming_someone_with_nothing_to_give_is_going_to_see_if_they_are_there() -> None:
     """A person named but nothing to give or say: what's wanted is whether that person is there.
 
-    This cell must not silently collapse into "go take a look": that would drop exactly what the
+    A named LOOK must say whether that person was there: that is what the
     requester wanted to know.
     """
     env = _world()
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
     runner, messages = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", recipient_id="a2"), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.LOOK, person_id="a2"),)), requester_id="a1")
     await _run_full_errand(runner)
     assert "不在" in (await messages.collect(step=4))[0].content
 
     env.place_agent(agent_id="a2", location_id="gate")
-    env.assign_errand(ErrandOrder(npc_id, "gate", recipient_id="a2"), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.LOOK, person_id="a2"),)), requester_id="a1")
     for step in range(4, 7):
         await runner.advance(step)
     report = [m for m in await messages.collect(step=7) if m.recipients == ["a1"]][0].content
@@ -568,16 +566,380 @@ async def test_a_thing_meant_for_someone_absent_comes_back_rather_than_being_lef
     ))
     runner, messages = _runner(env)
     env.assign_errand(
-        ErrandOrder(npc_id, "gate", item_id="letter", recipient_id="a2", message="今夜勿出"),
+        ErrandOrder(npc_id, "gate", tasks=(
+            ErrandTask(ErrandTaskType.DELIVER, item_id="letter", person_id="a2"),
+            ErrandTask(ErrandTaskType.RELAY, person_id="a2", message="今夜勿出"),
+        )),
         requester_id="a1",
     )
     await _run_full_errand(runner)
 
-    assert env.get_entity("letter").owner_id == npc_id   # still in his hands
+    assert env.get_entity("letter").owner_id == "a1"
     posted = await messages.collect(step=4)
     assert not [m for m in posted if m.recipients is None]   # not redirected into a public one
     report = [m for m in posted if m.recipients == ["a1"]][0].content
     assert "没能交出去" in report and "话没能带到" in report
+
+
+@pytest.mark.parametrize("requester_home", [True, False])
+@pytest.mark.parametrize("fetch", [True, False], ids=["fetched", "undelivered"])
+@pytest.mark.asyncio
+async def test_only_this_errands_parcel_is_settled_at_its_origin_after_restore(
+    fetch: bool, requester_home: bool,
+) -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.register_entity(WorldEntity(
+        "parcel", "木匣", WorldEntityType.ITEM,
+        presence=EntityPresence.AT_LOCATION if fetch else EntityPresence.HELD,
+        presence_ref="gate" if fetch else "a1",
+    ))
+    env.register_entity(WorldEntity(
+        "runner_bag", "布袋", WorldEntityType.ITEM, presence=EntityPresence.HELD, presence_ref=npc_id,
+    ))
+    task = (ErrandTask(ErrandTaskType.FETCH, item_id="parcel", fetch_item_name="木匣") if fetch
+            else ErrandTask(ErrandTaskType.DELIVER, item_id="parcel", person_id="a2"))
+    order = ErrandOrder(npc_id, "gate", tasks=(task,))
+    [result] = await _run_errand(env, order, doer_id="a1")
+    assert result.succeeded and "木匣" in result.factual_memory
+    if fetch:
+        assert not result.entity_state_changes
+        assert "木匣" not in result.observations[0].text
+    for change in result.entity_state_changes:
+        env.change_entity_state(change, doer_id="a1")
+    runner, _ = _runner(env)
+    await runner.advance(1)
+    assert env.get_entity("parcel").owner_id == npc_id
+    assert env.get_npc(npc_id).errand.return_pending
+    assert env.get_npc(npc_id).errand.order.tasks == (task,)
+
+    fresh = _world()
+    fresh.place_agent(agent_id="a1", location_id="hall" if requester_home else "yard")
+    restore(fresh, saved(env))
+    runner, messages = _runner(fresh, souls={"a1": SoulLayer(name="阿墨", gender="男", age=24)})
+    await runner.advance(2)
+    parcel = fresh.get_entity("parcel")
+    assert (parcel.owner_id, parcel.location_id) == (
+        ("a1", None) if requester_home else (None, "hall")
+    )
+    assert fresh.get_entity("runner_bag").owner_id == npc_id
+    assert fresh.get_npc(npc_id).errand is None
+    [report] = await messages.collect(step=3)
+    assert ("从地上拿起了木匣" if fetch else "木匣没能交出去") in report.metadata["spoken"]
+    final = "把木匣交给了阿墨" if requester_home else "把木匣放在了大殿的地上"
+    assert final in report.metadata["spoken"]
+    assert final in npc_outcomes(fresh)[npc_id]["text"]
+
+
+@pytest.mark.asyncio
+async def test_pickup_uses_only_unambiguous_public_takeable_ground_items_on_arrival() -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.place_agent(agent_id="a2", location_id="gate")
+    env.register_entity(WorldEntity("one", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    env.register_entity(WorldEntity("fixed", "木匣", WorldEntityType.LANDMARK, presence_ref="gate"))
+    env.register_entity(WorldEntity(
+        "hidden", "木匣", WorldEntityType.ITEM, presence_ref="gate", is_public=False,
+    ))
+    env.register_entity(WorldEntity("far", "木匣", WorldEntityType.ITEM, presence_ref="yard"))
+    order = ErrandOrder(npc_id, "gate", tasks=(
+        ErrandTask(ErrandTaskType.FETCH, item_id="one", fetch_item_name="木匣"),
+    ))
+    runner, messages = _runner(env)
+    assert "木匣" not in runner._intent(order)
+    assert {"one", "fixed", "hidden", "far"} <= {item.entity_id for item in env.all_live_entities()}
+    assert env.assign_errand(order, requester_id="a1")
+    env.register_entity(WorldEntity("two", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    await runner.advance(1)
+    assert "木匣" not in npc_outcomes(env)[npc_id]["text"]
+    await runner.advance(2)
+    assert not env.get_items_of(npc_id)
+    [report] = await messages.collect(step=3)
+    assert "没能确定要拿哪一件" in report.metadata["spoken"]
+
+    env.change_entity_state(EntityStateChange("two", destroyed=True))
+    assert env.assign_errand(order, requester_id="a1")
+    env.change_entity_state(EntityStateChange("one", owner_id="a2"))
+    await runner.advance(3)
+    await runner.advance(4)
+    [report] = await messages.collect(step=5)
+    assert "没在地上找到能拿走的木匣" in report.metadata["spoken"]
+    assert not env.get_items_of("a1")
+    assert env.get_entity("one").owner_id == "a2"
+    assert env.get_entity("hidden").location_id == "gate"
+
+
+@pytest.mark.asyncio
+async def test_fetch_rechecks_the_bound_item_after_restore() -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.register_entity(WorldEntity("original", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    unbound = ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.FETCH, fetch_item_name="木匣"),))
+    assert not env.assign_errand(unbound, requester_id="a1")
+    order = ErrandOrder(npc_id, "gate", tasks=(
+        ErrandTask(ErrandTaskType.FETCH, item_id="original", fetch_item_name="木匣"),
+    ))
+    assert env.assign_errand(order, requester_id="a1")
+
+    fresh = _world()
+    restore(fresh, saved(env))
+    fresh.change_entity_state(EntityStateChange("original", location_id="yard"))
+    fresh.register_entity(WorldEntity("other", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    runner, messages = _runner(fresh)
+    await _run_full_errand(runner)
+    assert fresh.get_entity("other").location_id == "gate"
+    assert fresh.get_entity("original").location_id == "yard"
+    [report] = await messages.collect(step=3)
+    assert "没能找到交代我取回的那件木匣" in report.metadata["spoken"]
+
+
+@pytest.mark.asyncio
+async def test_a_renamed_item_is_not_recognized_by_its_hidden_id() -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.register_entity(WorldEntity("box", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    order = ErrandOrder(npc_id, "gate", tasks=(
+        ErrandTask(ErrandTaskType.FETCH, item_id="box", fetch_item_name="木匣"),
+    ))
+    assert env.assign_errand(order, requester_id="a1")
+    env.change_entity_state(EntityStateChange("box", new_name="漆匣"))
+    runner, messages = _runner(env)
+    await _run_full_errand(runner)
+    [report] = await messages.collect(step=3)
+    assert "没在地上找到能拿走的木匣" in report.metadata["spoken"]
+    assert env.get_entity("box").location_id == "gate"
+
+
+@pytest.mark.asyncio
+async def test_restore_discards_a_name_only_fetch_order() -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.register_entity(WorldEntity("box", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    assert env.assign_errand(
+        ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.FETCH, item_id="box", fetch_item_name="木匣"),)),
+        requester_id="a1",
+    )
+    payload = saved(env)
+    old_errand = payload["npcs"][npc_id]["errand"]
+    del old_errand["return_pending"]
+    old_errand["return_item_id"] = ""
+    del old_errand["next_task"]
+    old_errand["order"] = {"npc_id": npc_id, "destination_id": "gate",
+                           "item_id": "", "fetch_item_name": "木匣"}
+    fresh = _world()
+    fresh.place_agent(agent_id="a1", location_id="hall")
+    restore(fresh, payload)
+    runner, _ = _runner(fresh)
+    await runner.advance(1)
+    assert fresh.get_npc(npc_id).errand is None
+    assert fresh.get_entity("box").location_id == "gate"
+
+
+@pytest.mark.asyncio
+async def test_a_parcel_lost_on_the_way_back_is_never_recreated_or_substituted() -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.register_entity(WorldEntity("original", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    runner, messages = _runner(env)
+    env.assign_errand(
+        ErrandOrder(npc_id, "gate", tasks=(
+            ErrandTask(ErrandTaskType.FETCH, item_id="original", fetch_item_name="木匣"),
+        )),
+        requester_id="a1",
+    )
+    await runner.advance(1)
+    env.change_entity_state(EntityStateChange("original", destroyed=True))
+    env.register_entity(WorldEntity(
+        "other", "木匣", WorldEntityType.ITEM, presence=EntityPresence.HELD, presence_ref=npc_id,
+    ))
+    await runner.advance(2)
+    [report] = await messages.collect(step=3)
+    assert "没能把木匣带回来" in report.metadata["spoken"]
+    assert env.get_entity("other").owner_id == npc_id
+    assert env.get_entity("original").is_destroyed
+
+
+@pytest.mark.asyncio
+async def test_a_delivered_parcel_later_back_in_the_runners_hands_is_not_return_cargo() -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.place_agent(agent_id="a2", location_id="gate")
+    env.register_entity(WorldEntity(
+        "parcel", "木匣", WorldEntityType.ITEM, presence=EntityPresence.HELD, presence_ref=npc_id,
+    ))
+    runner, _ = _runner(env)
+    env.assign_errand(
+        ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.DELIVER, item_id="parcel", person_id="a2"),)),
+        requester_id="a1",
+    )
+    await runner.advance(1)
+    assert env.get_entity("parcel").owner_id == "a2"
+    env.change_entity_state(EntityStateChange("parcel", owner_id=npc_id))
+    fresh = _world()
+    fresh.place_agent(agent_id="a1", location_id="hall")
+    restore(fresh, saved(env))
+    runner, _ = _runner(fresh)
+    await runner.advance(2)
+    assert fresh.get_entity("parcel").owner_id == npc_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_failures", [0, 1])
+async def test_a_stranded_runner_leaves_the_item_where_he_stands(
+    report_failures: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _world()
+    env.space.register_place(_location("island", "孤岛"))
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.register_entity(WorldEntity("parcel", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    runner, messages = _runner(env)
+    env.assign_errand(
+        ErrandOrder(npc_id, "gate", tasks=(
+            ErrandTask(ErrandTaskType.FETCH, item_id="parcel", fetch_item_name="木匣"),
+        )),
+        requester_id="a1",
+    )
+    await runner.advance(1)
+    assert env.displace_npc(npc_id, "island")
+    publish = messages.publish
+    attempts = 0
+
+    async def publish_report(message: Message) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= report_failures:
+            raise OSError("Queue unavailable")
+        await publish(message)
+
+    monkeypatch.setattr(messages, "publish", publish_report)
+    await runner.advance(2)
+    assert env.get_entity("parcel").location_id == "island"
+    if report_failures:
+        await runner.advance(3)
+    [report] = await messages.collect(step=3 + report_failures)
+    assert "没能回到原地" in report.metadata["spoken"]
+    assert report.metadata["spoken"].count("到不了大殿。") == 1
+    assert report.metadata["spoken"].count("把木匣放在了孤岛的地上") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requester_home", [True, False])
+async def test_an_order_tracks_each_delivery_fetch_and_listener_separately(requester_home: bool) -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="sender", location_id="hall")
+    env.place_agent(agent_id="receiver", location_id="gate")
+    env.place_agent(agent_id="listener", location_id="gate")
+    for item_id, name in (("letter", "书信"), ("box", "木匣")):
+        env.register_entity(WorldEntity(item_id, name, WorldEntityType.ITEM,
+                                        presence=EntityPresence.HELD, presence_ref="sender"))
+    env.register_entity(WorldEntity("bag", "布包", WorldEntityType.ITEM, presence_ref="gate"))
+    order = ErrandOrder(npc_id, "gate", tasks=(
+        ErrandTask(ErrandTaskType.DELIVER, item_id="letter", person_id="absent"),
+        ErrandTask(ErrandTaskType.DELIVER, item_id="box", person_id="receiver"),
+        ErrandTask(ErrandTaskType.FETCH, item_id="bag", fetch_item_name="布包"),
+        ErrandTask(ErrandTaskType.RELAY, person_id="listener", message="明日再来。"),
+    ))
+    [assigned] = await _run_errand(env, order, doer_id="sender")
+    assert assigned.succeeded
+    assert [change.entity_id for change in assigned.entity_state_changes] == ["letter", "box"]
+    for change in assigned.entity_state_changes:
+        env.change_entity_state(change, doer_id="sender")
+    runner, messages = _runner(env)
+    await runner.advance(1)
+    pending = env.get_npc(npc_id).errand
+    assert pending.next_task == 4 and pending.return_pending == {0, 2}
+    assert {i.entity_id for i in env.get_items_of(npc_id)} == {"letter", "bag"}
+    assert env.get_entity("box").owner_id == "receiver"
+    [spoken] = await messages.collect(step=2)
+    assert spoken.recipients == ["listener"] and spoken.content == "明日再来。"
+    snapshot = saved(env)
+    fresh = _world()
+    fresh.place_agent(agent_id="sender", location_id="hall" if requester_home else "yard")
+    restore(fresh, snapshot)
+    runner, messages = _runner(fresh)
+    await runner.advance(2)
+    final_items = fresh.get_items_of("sender") if requester_home else fresh.get_items_at("hall")
+    assert {i.entity_id for i in final_items} == {"letter", "bag"}
+    assert fresh.get_entity("box").owner_id == "receiver"
+    assert not fresh.get_items_of(npc_id)
+    [report] = await messages.collect(step=3)
+    text = report.metadata["spoken"]
+    assert text.index("书信没能交出去") < text.index("木匣已交到") < text.index("从地上拿起了布包")
+    assert text.index("从地上拿起了布包") < text.index("话已带到")
+
+
+@pytest.mark.asyncio
+async def test_losing_one_of_two_deliveries_before_handover_cancels_the_whole_order() -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="sender", location_id="hall")
+    for item_id in ("one", "two"):
+        env.register_entity(WorldEntity(item_id, "书信", WorldEntityType.ITEM,
+                                        presence=EntityPresence.HELD, presence_ref="sender"))
+    order = ErrandOrder(npc_id, "gate", tasks=(
+        ErrandTask(ErrandTaskType.DELIVER, item_id="one"),
+        ErrandTask(ErrandTaskType.DELIVER, item_id="two"),
+    ))
+    executor = ErrandExecutor(LiveWorldDirectory.from_agents({}, env))
+    state = await executor.start(_action("sender", npc_id, order), 1,
+                                 agents={}, environment=env, message_system=None)
+    env.change_entity_state(EntityStateChange("two", destroyed=True))
+    [result] = await executor.complete(state, 1, agents={}, environment=env, message_system=None)
+    assert not result.succeeded and not result.entity_state_changes
+    assert env.get_entity("one").owner_id == "sender"
+    assert env.get_npc(npc_id).errand is None
+
+
+@pytest.mark.asyncio
+async def test_message_retries_preserve_pickup_and_return_outcomes(monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _world()
+    npc_id = _bearer(env)
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.place_agent(agent_id="a2", location_id="gate")
+    env.register_entity(WorldEntity("parcel", "木匣", WorldEntityType.ITEM, presence_ref="gate"))
+    runner, messages = _runner(env)
+    env.assign_errand(ErrandOrder(npc_id, "gate", tasks=(
+        ErrandTask(ErrandTaskType.FETCH, item_id="parcel", fetch_item_name="木匣"),
+        ErrandTask(ErrandTaskType.RELAY, person_id="a2", message="明日再来。"),
+    )), requester_id="a1")
+
+    async def fail(message: Message) -> None:
+        raise OSError("Queue unavailable")
+
+    monkeypatch.setattr(messages, "publish", fail)
+    await runner.advance(1)
+    assert env.get_entity("parcel").owner_id == npc_id
+    assert env.get_npc(npc_id).errand.next_task == 1
+    assert env.get_npc(npc_id).errand.return_pending == {0}
+    snapshot = saved(env)
+    env = _world()
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.place_agent(agent_id="a2", location_id="gate")
+    restore(env, snapshot)
+    runner, messages = _runner(env)
+    publish = messages.publish
+    await runner.advance(2)
+    assert env.get_entity("parcel").owner_id == npc_id
+    monkeypatch.setattr(messages, "publish", fail)
+    await runner.advance(3)
+    assert env.get_entity("parcel").owner_id == "a1"
+    env.change_entity_state(EntityStateChange("parcel", owner_id=npc_id))
+    monkeypatch.setattr(messages, "publish", publish)
+    await runner.advance(4)
+    assert env.get_entity("parcel").owner_id == npc_id
+    instruction, report = await messages.collect(step=5)
+    assert instruction.recipients == ["a2"]
+    assert report.metadata["spoken"].count("从地上拿起了木匣") == 1
+    assert report.metadata["spoken"].count("把木匣交给了") == 1
 
 
 @pytest.mark.asyncio
@@ -635,7 +997,7 @@ async def test_it_does_not_report_seeing_itself() -> None:
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
     runner, messages = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
     await _run_full_errand(runner)
 
     report = (await messages.collect(step=4))[0].content
@@ -658,7 +1020,7 @@ async def test_the_thing_changes_hands_when_he_is_sent_off_with_it() -> None:
         entity_id="box", name="木匣", entity_type=WorldEntityType.ITEM,
         presence=EntityPresence.HELD, presence_ref="a1",   # requester holds it
     ))
-    order = ErrandOrder(npc_id, "gate", item_id="box", recipient_id="a2")
+    order = ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.DELIVER, item_id="box", person_id="a2"),))
     result = (await _run_errand(env, order, doer_id="a1"))[0]
 
     # The executor only declares; applying it belongs to the feedback layer, done by hand here.
@@ -695,7 +1057,7 @@ async def test_he_cannot_send_off_a_thing_that_is_not_in_his_own_hands() -> None
         presence=EntityPresence.HELD, presence_ref="a2",   # held by someone at the gate
     ))
     results = await _run_errand(
-        env, ErrandOrder(npc_id, "gate", item_id="box"), doer_id="a1",
+        env, ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.DELIVER, item_id="box"),)), doer_id="a1",
     )
 
     assert results[0].succeeded is False
@@ -719,7 +1081,9 @@ async def test_item_lost_after_assignment_does_not_enter_errand(destroyed: bool)
     ))
     executor = ErrandExecutor(LiveWorldDirectory.from_agents({}, env))
     state = await executor.start(
-        _action("a1", npc_id, ErrandOrder(npc_id, "gate", item_id="box")), 1,
+        _action("a1", npc_id, ErrandOrder(npc_id, "gate", tasks=(
+            ErrandTask(ErrandTaskType.DELIVER, item_id="box"),
+        ))), 1,
         agents={}, environment=env, message_system=None,
     )
     assert env.get_npc(npc_id).errand is not None
@@ -750,7 +1114,7 @@ async def test_walking_through_makes_no_news_but_it_is_still_standing_there() ->
     env.place_agent(agent_id="a1", location_id="hall")
     env.place_agent(agent_id="watch", location_id="gate")
     runner, _ = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
 
     await runner.advance(1)                              # hall → yard → gate
     env.begin_step(step=2, world_time=_world_time(2))    # carry → next step's ambient
@@ -769,7 +1133,7 @@ async def test_a_held_body_stops_where_it_stands_and_keeps_the_errand() -> None:
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
     runner, _ = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
     env.get_npc(npc_id).condition = BodyCondition(description="被按在地上", since_step=1)
 
     await runner.advance(1)
@@ -790,7 +1154,7 @@ async def test_a_place_it_cannot_reach_still_gets_an_answer() -> None:
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
     runner, messages = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "island", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "island"), requester_id="a1")
 
     await runner.advance(1)                               # no route → turns back
     await runner.advance(2)                               # already home → reports
@@ -800,87 +1164,35 @@ async def test_a_place_it_cannot_reach_still_gets_an_answer() -> None:
 
 
 @pytest.mark.asyncio
-async def test_every_cell_of_the_space_reads_as_its_own_errand() -> None:
-    """Run through all eight cells of the errand, each reading as a different task.
-
-    The capability set isn't enumerated; it's the combination of four axes (see ``ErrandOrder``), so
-    the number of errand kinds is 2³, not the length of a table. This test makes that executable:
-    no cell may silently collapse into another. Collapse is the quietest kind of loss: the
-    requester's intent is gone and nothing in the world shows it.
-    """
-    cells = [
-        # (carries item, names person, carries message) → the line that must appear in the report
-        ((False, False, False), "到达时所见"),   # "go look": what he saw comes back
-        ((False, False, True),  "当着"),
-        ((False, True,  False), "在宫门。"),
-        ((False, True,  True),  "话已带到"),
-        ((True,  False, False), "已放在宫门"),
-        ((True,  False, True),  "当着"),
-        ((True,  True,  False), "已交到"),
-        ((True,  True,  True),  "已交到"),
-    ]
-    for i, ((carry, name, speak), expected) in enumerate(cells):
-        env = _world()
-        npc_id = _bearer(env)
-        env.place_agent(agent_id="a1", location_id="hall")
-        env.place_agent(agent_id="a2", location_id="gate")
-        if carry:
-            env.register_entity(WorldEntity(
-                entity_id="thing", name="木匣", entity_type=WorldEntityType.ITEM,
-                presence=EntityPresence.HELD, presence_ref=npc_id,
-            ))
-        runner, messages = _runner(env)
-        env.assign_errand(ErrandOrder(
-            npc_id, "gate",
-            item_id="thing" if carry else "",
-            recipient_id="a2" if name else "",
-            message="传一句话" if speak else "",
-        ), requester_id="a1")
-        await _run_full_errand(runner)
-
-        report = [
-            m for m in await messages.collect(step=4) if m.recipients == ["a1"]
-        ][0].content
-        assert expected in report, f"第{i + 1}格({carry},{name},{speak}) 读不出「{expected}」：\n{report}"
-
-
-def test_the_judge_and_the_runner_read_the_same_errand_the_same_way() -> None:
-    """What the judge reads must be exactly what the runner will do.
-
-    The judge uses the order to decide acceptance, the runner to carry it out; interpreted
-    separately, "just go look" gets approved and something else gets done. Compared cell by cell.
-    """
+@pytest.mark.parametrize(("tasks", "assignment", "spoken"), [
+    ((ErrandTask(ErrandTaskType.LOOK),), "前往宫门看看", "到达时所见"),
+    ((ErrandTask(ErrandTaskType.LOOK, person_id="a2"),), "在不在宫门", "在宫门。"),
+    ((ErrandTask(ErrandTaskType.DELIVER, item_id="box"),), "放在宫门", "已放在宫门"),
+    ((ErrandTask(ErrandTaskType.DELIVER, item_id="box", person_id="a2"),), "交到", "已交到"),
+    ((ErrandTask(ErrandTaskType.RELAY, message="传一句话"),), "宫门当众", "当着"),
+    ((ErrandTask(ErrandTaskType.RELAY, person_id="a2", message="传一句话"),), "带一句话", "话已带到"),
+    ((ErrandTask(ErrandTaskType.FETCH, item_id="ground", fetch_item_name="布包"),), "找地上的布包", "从地上拿起了布包"),
+])
+async def test_assignment_and_report_describe_the_same_task(
+    tasks: tuple[ErrandTask, ...], assignment: str, spoken: str,
+) -> None:
     from engine.executors.errand import _render_errand
 
     env = _world()
     npc_id = _bearer(env)
-    env.register_entity(WorldEntity(
-        entity_id="thing", name="木匣", entity_type=WorldEntityType.ITEM,
-        presence=EntityPresence.HELD, presence_ref=npc_id,
-    ))
+    env.place_agent(agent_id="a1", location_id="hall")
+    env.place_agent(agent_id="a2", location_id="gate")
+    env.register_entity(WorldEntity("ground", "布包", WorldEntityType.ITEM, presence_ref="gate"))
+    env.register_entity(WorldEntity("box", "木匣", WorldEntityType.ITEM,
+                                    presence=EntityPresence.HELD, presence_ref=npc_id))
+    order = ErrandOrder(npc_id, "gate", tasks=tasks)
     directory = LiveWorldDirectory.from_agents({}, env)
-
-    # The phrase the judge side must name in each cell, matching the runner-side test cell by cell.
-    for (carry, name, speak), must_say in [
-        ((False, False, False), "前往宫门看看"),   # destination-only is a task too
-        ((False, False, True),  "宫门当众"),
-        ((False, True,  False), "在不在宫门"),
-        ((False, True,  True),  "带一句话"),
-        ((True,  False, False), "放在宫门"),
-        ((True,  False, True),  "宫门当众"),
-        ((True,  True,  False), "交到"),
-        ((True,  True,  True),  "交到"),
-    ]:
-        rendered = " / ".join(_render_errand(
-            ErrandOrder(
-                npc_id, "gate",
-                item_id="thing" if carry else "",
-                recipient_id="a2" if name else "",
-                message="传一句话" if speak else "",
-            ),
-            environment=env, directory=directory,
-        ))
-        assert must_say in rendered, f"({carry},{name},{speak}) 判官读到「{rendered}」，缺「{must_say}」"
+    assert assignment in "，".join(_render_errand(order, environment=env, directory=directory))
+    assert env.assign_errand(order, requester_id="a1")
+    runner, messages = _runner(env)
+    await _run_full_errand(runner)
+    [report] = [m for m in await messages.collect(step=3) if m.recipients == ["a1"]]
+    assert spoken in report.content
 
 
 # ---------------------------------------------------------------------------
@@ -907,7 +1219,7 @@ async def test_a_body_can_be_held_down_without_losing_what_it_was_sent_to_do() -
     # world, or assign_errand silently returns False and this test checks "is the errand still
     # there" for an errand never sent.
     env.place_agent(agent_id="a2", location_id="hall")
-    assert env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a2")
+    assert env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a2")
 
     llm = _FixedLLM(
         '{"reason":"他手无寸铁，被当场按住","success":true,"deed":"restrain",'
@@ -941,7 +1253,7 @@ async def test_a_body_can_be_held_down_without_losing_what_it_was_sent_to_do() -
     env.apply_npc_effect(effect)
     assert env.get_npc(npc_id).errand is not None
     assert env.get_body_location(npc_id) == "hall"
-    assert not env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    assert not env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
 
 
 @pytest.mark.asyncio
@@ -1041,7 +1353,7 @@ async def test_the_report_says_where_the_words_end_and_the_scene_begins() -> Non
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
     runner, messages = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
     for step in (1, 2, 3):
         env.begin_step(step=step, world_time=_world_time(step))
         await runner.advance(step)
@@ -1140,7 +1452,7 @@ async def test_each_step_says_what_happened_to_him_where_he_stands() -> None:
         "a2": SoulLayer(name="阿石", gender="男", age=27),
     })
     env.assign_errand(
-        ErrandOrder(npc_id, "gate", (), recipient_id="a2", message="今夜勿出"),
+        ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.RELAY, person_id="a2", message="今夜勿出"),)),
         requester_id="a1",
     )
 
@@ -1157,7 +1469,7 @@ async def test_each_step_says_what_happened_to_him_where_he_stands() -> None:
     # where he stands match.
     assert seen[0] == ({"text": "给阿石带了句话：今夜勿出", "ongoing": False}, "gate")
     # He walks back to the hall and reports that step, so he's in the hall.
-    assert seen[1] == ({"text": "回来向阿墨回了话", "ongoing": False}, "hall")
+    assert seen[1] == ({"text": "回来向阿墨报告了任务情况", "ongoing": False}, "hall")
 
     # Each line belongs to its own step: begin_step clears the previous one.
     env.begin_step(step=3, world_time=_world_time(3))
@@ -1176,7 +1488,7 @@ async def test_a_trip_with_nothing_to_deliver_still_says_he_got_there() -> None:
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
     runner, _ = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", ()), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate"), requester_id="a1")
     env.begin_step(step=1, world_time=_world_time(1))
     await runner.advance(1)
 
@@ -1185,8 +1497,7 @@ async def test_a_trip_with_nothing_to_deliver_still_says_he_got_there() -> None:
 
 @pytest.mark.asyncio
 async def test_one_visit_can_get_two_things_done() -> None:
-    """The last cell of the table: hand over the item and deliver the message; both must be
-    said.
+    """A delivery followed by a relay to the same person appears as one visit.
 
     The combined line is written by the code that actually does the task, since only it knows these
     are two halves of one visit, and that the recipient is one person, so the name appears once;
@@ -1206,7 +1517,10 @@ async def test_one_visit_can_get_two_things_done() -> None:
         "a2": SoulLayer(name="阿石", gender="男", age=27),
     })
     env.assign_errand(
-        ErrandOrder(npc_id, "gate", item_id="e1", recipient_id="a2", message="今夜勿出"),
+        ErrandOrder(npc_id, "gate", tasks=(
+            ErrandTask(ErrandTaskType.DELIVER, item_id="e1", person_id="a2"),
+            ErrandTask(ErrandTaskType.RELAY, person_id="a2", message="今夜勿出"),
+        )),
         requester_id="a1",
     )
     env.begin_step(step=1, world_time=_world_time(1))
@@ -1281,7 +1595,7 @@ async def test_the_legs_he_walks_are_the_lines_the_reader_is_told() -> None:
         dest = legs[0]
 
         env.begin_step(step=1, world_time=_world_time(1))
-        env.assign_errand(ErrandOrder(npc_id, dest, message="今夜勿出"), requester_id="a1")
+        env.assign_errand(ErrandOrder(npc_id, dest, tasks=(ErrandTask(ErrandTaskType.RELAY, message="今夜勿出"),)), requester_id="a1")
         await runner.advance(1)
         # The assignment step: he doesn't move or speak; this step's event is in the requester's
         # line.
@@ -1299,7 +1613,7 @@ async def test_the_legs_he_walks_are_the_lines_the_reader_is_told() -> None:
                 bool(line.get("ongoing", False)),
             ))
 
-        going, home = "正往{}去当众传句话", "回来向阿墨回了话"
+        going, home = "正往{}去当众传句话", "回来向阿墨报告了任务情况"
         empty = "传了句话，但此处无人，没有人听见：今夜勿出"
         if hops == 1:
             assert seen == [
@@ -1332,7 +1646,7 @@ async def test_a_trip_that_covered_no_ground_still_announces_what_he_did() -> No
     env.place_agent(agent_id="a2", location_id="hall")
     runner, _ = _runner(env, souls={"a2": SoulLayer(name="阿石", gender="男", age=27)})
     env.assign_errand(
-        ErrandOrder(npc_id, "hall", recipient_id="a2", message="今夜勿出"), requester_id="a1",
+        ErrandOrder(npc_id, "hall", tasks=(ErrandTask(ErrandTaskType.RELAY, person_id="a2", message="今夜勿出"),)), requester_id="a1",
     )
     env.begin_step(step=1, world_time=_world_time(1))
     await runner.advance(1)
@@ -1349,7 +1663,7 @@ async def test_a_trip_that_covered_no_ground_still_announces_what_he_did() -> No
     npc_id = _bearer(env)
     env.place_agent(agent_id="a1", location_id="hall")
     runner, _ = _runner(env)
-    env.assign_errand(ErrandOrder(npc_id, "gate", message="今夜勿出"), requester_id="a1")
+    env.assign_errand(ErrandOrder(npc_id, "gate", tasks=(ErrandTask(ErrandTaskType.RELAY, message="今夜勿出"),)), requester_id="a1")
     env.begin_step(step=1, world_time=_world_time(1))
     await runner.advance(1)
     assert npc_outcomes(env)[npc_id] == {"text": "去不了宫门", "ongoing": False}

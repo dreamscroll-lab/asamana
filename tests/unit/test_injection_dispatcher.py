@@ -8,6 +8,7 @@ human director must get the same answer.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,7 +21,8 @@ from engine.execution_processor import ExecutionProcessor
 from engine.executors.registry import ActionExecutorRegistry
 from engine.injection import Author, BroadcastSpec, InjectionDispatcher, MessageSpec
 from engine.message_system import MessageSystem
-from engine.world_mutation import EntityMutation, SpawnMutation, WorldMutationChannel
+from tests.unit.world_setups import setup_of
+from engine.world_mutation import AddAgent, EntityMutation, AddAgentMutation, SpawnMutation, WorldMutationChannel
 from core.interfaces.severity import Severity
 from providers.message.in_memory import InMemoryMessageProvider
 from core.interfaces.place import Place
@@ -37,7 +39,7 @@ def _agent(agent_id: str, name: str, location: str, *, active: bool = True) -> S
     )
 
 
-def _setup():
+def _setup(*, add_agent: AddAgent | None = None):
     environment = EnvironmentSystem()
     for place_id, name in (("palace", "太极宫"), ("market", "西市")):
         environment.space.register_place(Place(place_id=place_id, name=name))
@@ -55,6 +57,7 @@ def _setup():
         broadcast_channel=broadcast_channel,
         message_system=message_system,
         mutation_channel=WorldMutationChannel(
+            add_agent=add_agent,
             environment=environment,
             seconds_per_step=3600,
             processor=ExecutionProcessor(
@@ -162,3 +165,17 @@ async def test_nothing_dispatched_means_no_event() -> None:
     )
 
     assert committed is None
+
+
+@pytest.mark.asyncio
+async def test_director_cannot_commit_character_introduction() -> None:
+    admit = AsyncMock()
+    dispatcher, agents, *_ = _setup(add_agent=admit)
+    [definition] = setup_of({"new": {"name": "沈砚"}}).characters
+    committed = await dispatcher.dispatch(
+        author=Author.DIRECTOR, step=3, agents=agents, narrative_desc="",
+        broadcast=None, message=None,
+        mutations=[AddAgentMutation(observation="沈砚出现了。", definition=definition)],
+    )
+    assert committed is None
+    admit.assert_not_awaited()

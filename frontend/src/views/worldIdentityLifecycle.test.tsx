@@ -46,7 +46,7 @@ vi.mock("react-router-dom", () => ({
 vi.mock("../lib/deployment", async (original) => ({
   ...await original<typeof import("../lib/deployment")>(), useModelKeys: () => true,
 }));
-vi.mock("../lib/cast", () => ({ useCast: global.cast, loadCast: vi.fn(), reloadCast: global.reloadCast }));
+vi.mock("../lib/cast", () => ({ useCast: global.cast, loadCast: vi.fn().mockResolvedValue({}), ensureCast: vi.fn().mockResolvedValue(undefined), reloadCast: global.reloadCast }));
 vi.mock("../lib/places", async (original) => ({
   ...await original<typeof import("../lib/places")>(),
   usePlaces: global.places, loadPlaces: vi.fn(), reloadPlaces: global.reloadPlaces,
@@ -78,6 +78,7 @@ const meta: WorldMeta = {
 };
 const setup: SetupView = {
   narrative_theme: "",
+  step_seconds_range: [3600, 14400],
   opening_time: { era_name: "", start_year: 1, start_month: 1, start_day: 1, start_hour: 6 },
   entities: [], npcs: [],
   seconds_per_step: 3600, historical_events: [], relations: [], sub_places: [],

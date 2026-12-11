@@ -21,6 +21,7 @@ function elements(node: ReactNode): Element[] {
 }
 const setup: SetupView = {
   narrative_theme: "信任", seconds_per_step: 3600,
+  step_seconds_range: [3600, 14400],
   opening_time: { era_name: "", start_year: 1, start_month: 1, start_day: 1, start_hour: 6 },
   characters: [], entities: [], npcs: [], relations: [], historical_events: [], sub_places: [],
 };
@@ -46,7 +47,9 @@ it("uses shared inputs and native validation, preserving the draft when saving f
   expect(elements(form).some((e) => e.type === "select")).toBe(false);
   const pace = render().find((e) => e.type === "select")!;
   expect(String(pace.props.className)).toContain(SETUP_INPUT);
-  (pace.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: "2" } });
+  expect(elements(pace).filter((e) => e.type === "option").map((e) => e.props.value))
+    .toEqual([3600, 7200, 10800, 14400]);
+  (pace.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: "7200" } });
   const submit = () => (render().find((e) => e.type === "form")!.props.onSubmit as (e: FormEvent) => void)(
     { preventDefault: vi.fn() } as unknown as FormEvent,
   );
@@ -87,13 +90,27 @@ it("cancels the header pace change with the rest of the world settings", () => {
   };
   (render().find((e) => e.type === "button")!.props.onClick as () => void)();
   (render().find((e) => e.type === "select")!.props.onChange as (e: { target: { value: string } }) => void)(
-    { target: { value: "4" } },
+    { target: { value: "14400" } },
   );
-  expect(render().find((e) => e.type === "select")!.props.value).toBe(4);
+  expect(render().find((e) => e.type === "select")!.props.value).toBe(14400);
   (render().find((e) => e.type === "button" && e.props.children === "取消")!.props.onClick as () => void)();
   expect(render().some((e) => e.type === "select")).toBe(false);
   expect(onSave).not.toHaveBeenCalled();
   expect(onEditingChange).toHaveBeenLastCalledWith(false);
   (render().find((e) => e.type === "button")!.props.onClick as () => void)();
-  expect(render().find((e) => e.type === "select")!.props.value).toBe(1);
+  expect(render().find((e) => e.type === "select")!.props.value).toBe(3600);
+});
+
+it("requires a new selection when the saved step length exceeds the server range", () => {
+  const saved = { ...setup, seconds_per_step: 18000 };
+  const render = () => {
+    hooks.index = 0;
+    return elements(LorePanel({ setup: saved, editable: true, onSave: vi.fn(), onEditingChange: vi.fn() }));
+  };
+  (render().find((e) => e.type === "button")!.props.onClick as () => void)();
+  const pace = render().find((e) => e.type === "select")!;
+  expect(elements(pace).find((e) => e.type === "option" && e.props.value === 18000)?.props.disabled).toBe(true);
+  expect(render().find((e) => e.props.type === "submit")?.props.disabled).toBe(true);
+  (pace.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: "14400" } });
+  expect(render().find((e) => e.props.type === "submit")?.props.disabled).toBe(false);
 });

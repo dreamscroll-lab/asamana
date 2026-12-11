@@ -32,7 +32,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
 from agent.actor_operations import requires_actor_interpretation
-from core.interfaces.action import Ref
+from core.interfaces.action import ErrandTaskRequest, ErrandTaskType, Ref
 from core.interfaces.actor import (
     ActorIntent,
     ActorOperation,
@@ -104,7 +104,9 @@ def build_actor_router(services: ApiServices) -> Any:
             decoded = _decode_intent(payload)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise HTTPException(status_code=400, detail=f"Malformed intent: {exc}") from exc
-        for text in (decoded.text, decoded.description, decoded.parameters.message):
+        for text in (decoded.text, decoded.description, decoded.parameters.message,
+                     *(task.message for task in decoded.parameters.tasks or ()),
+                     *(task.fetch_item_name for task in decoded.parameters.tasks or ())):
             if text is not None and len(text) > _MAX_ANSWER_CHARS:
                 raise HTTPException(status_code=400, detail=f"Text must be within {_MAX_ANSWER_CHARS} characters")
         if requires_actor_interpretation(decoded):
@@ -253,9 +255,17 @@ def _decode_intent(data: Any) -> ActorIntent:
         "target": _decode_target,
         "description": _string,
         "parameters": lambda v: _build(ActorOperationParameters, v, {
-            "destination_id": _string, "item_id": _string, "recipient_id": _string,
-            "message": _string, "announce": _boolean, "anonymous": _boolean,
+            "destination_id": _string, "tasks": lambda tasks: tuple(_decode_errand_task(t) for t in _items(tasks)),
+            "message": _string, "anonymous": _boolean,
         }),
+    })
+
+
+def _decode_errand_task(data: Any) -> ErrandTaskRequest:
+    return _build(ErrandTaskRequest, data, {
+        "type": lambda value: ErrandTaskType(_string(value)),
+        "person_id": _string, "item_id": _string, "fetch_item_name": _string,
+        "message": _string, "announce": _boolean,
     })
 
 

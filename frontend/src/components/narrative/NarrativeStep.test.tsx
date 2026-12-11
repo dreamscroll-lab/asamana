@@ -13,7 +13,8 @@ function render(outcome: string, ongoing = false, condition = ""): string {
         location_id: "hall", agents: [], entities: {}, events: [],
         npcs: [{
           npc_id: "runner",
-          public: { condition, displaced: false, carrying: {} },
+          public: { condition, displaced: false, carrying: {}, entity_transfers: [] },
+          shared: { entity_transfers: [] },
           private: { outcome, ongoing, carrying: {} },
         }],
       },
@@ -26,7 +27,7 @@ function render(outcome: string, ongoing = false, condition = ""): string {
 
 describe("step inactivity", () => {
   it.each([
-    ["回来向某人回了话", false],
+    ["回来向某人报告了任务情况", false],
     ["正往回走", true],
   ])("shows an NPC's activity without claiming nobody acted: %s", (outcome, ongoing) => {
     const html = render(outcome, ongoing);

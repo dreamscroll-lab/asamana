@@ -6,7 +6,7 @@ from __future__ import annotations
 from engine.environment import IN_TRANSIT
 from engine.executors.social import SocialExecutor
 from core.interfaces.action import DialogueTurn
-from interaction.models import EntityPrivateView, EntityView, StepView
+from interaction.models import EntityPrivateView, EntityTransferView, EntityView, StepView
 from tests.unit.step_view import TRANSIT, agent, agents, events, npcs, snapshot_of
 
 
@@ -60,6 +60,39 @@ def test_an_npc_stands_in_the_scope_its_body_is_in() -> None:
     assert {npc_id: where for npc_id, (where, _) in npcs(view).items()} == {
         "n1": "loc-gate", "n2": TRANSIT,
     }
+
+
+def test_npc_transfer_facts_survive_snapshot_projection() -> None:
+    view = StepView.from_snapshot(snapshot_of(npcs={"n1": {
+        "name": "信使", "location_id": "loc-gate", "entity_transfers": [{
+            "entity_id": "letter", "name": "信", "from_owner_id": "n1",
+            "to_owner_id": "a", "location_id": "loc-gate", "audience": ["n1", "a"],
+        }],
+    }}))
+    npc = npcs(view)["n1"][1]
+    assert npc.public.entity_transfers == []
+    assert npc.shared.entity_transfers == [
+        EntityTransferView("letter", "信", "n1", "a", "loc-gate", ("n1", "a"), 0),
+    ]
+
+
+def test_npc_transfer_tiers_preserve_original_mutation_order() -> None:
+    transfers = [
+        {"entity_id": "box", "name": "匣", "from_owner_id": "a", "to_owner_id": "n1",
+         "location_id": "loc-gate", "audience": ["a", "n1"]},
+        {},
+        {"entity_id": "box", "name": "匣", "from_owner_id": "n1", "to_owner_id": None,
+         "location_id": "loc-gate", "audience": None},
+        {"entity_id": "letter", "name": "信", "from_owner_id": "n1", "to_owner_id": "b",
+         "location_id": "loc-gate", "audience": ["n1", "b"]},
+    ]
+    view = StepView.from_snapshot(snapshot_of(npcs={"n1": {
+        "name": "信使", "location_id": "loc-gate", "entity_transfers": transfers,
+    }}))
+    npc = npcs(view)["n1"][1]
+    assert [transfer.index for transfer in npc.public.entity_transfers] == [2]
+    assert [transfer.index for transfer in npc.shared.entity_transfers] == [0, 3]
+    assert [transfer.audience for transfer in npc.shared.entity_transfers] == [("a", "n1"), ("n1", "b")]
 
 
 def test_entities_are_a_projection_not_the_restore_payload() -> None:

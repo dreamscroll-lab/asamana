@@ -35,7 +35,10 @@ from agent.personality import (
     SoulLayer,
     StateLayer,
 )
-from core.interfaces.action import ActionType
+from core.interfaces.action import ActionType, ErrandTaskType
+from core.interfaces.condition import BodyCondition
+from core.interfaces.entity import WorldEntity, WorldEntityType
+from engine.environment import EnvironmentSystem
 from core.interfaces.message import Message
 from core.interfaces.perception import (
     NpcIdentity, PerceivedNpc,
@@ -688,6 +691,69 @@ def _capture_calls(engine, payloads: List[str]) -> List[list]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("confined,repeat_move", [(True, False), (True, True), (False, False)])
+async def test_confined_move_uses_the_semantic_retry(container, confined: bool, repeat_move: bool) -> None:
+    personality = _make_personality()
+    personality.set_condition(BodyCondition(description="腿上有伤", confined=confined))
+    engine = DecisionEngine(container.llm_router)
+    move = json.dumps({
+        "selected_index": next(i for i, choice in enumerate(_ACTION_SPACE) if choice.action_type is ActionType.MOVE),
+        "destination_index": 1, "action_description": "前往大门",
+    })
+    seen = _capture_calls(engine, [move, move if repeat_move else _OBJECTLESS_REST_COMPLETE])
+    packet = _make_packet(reachable_location_ids=["gate"])
+    result = await engine.decide(personality=personality, packet=packet)
+
+    if not confined:
+        assert len(seen) == 1
+        assert result.action is not None and result.action.action_type is ActionType.MOVE
+        return
+    assert len(seen) == 2
+    assert "不可选 MOVE" in seen[0][-1].content
+    assert "不可选 MOVE" in seen[1][-1].content
+    if repeat_move:
+        assert result.status is DecisionStatus.FAILED and result.action is None
+    else:
+        assert result.action is not None and result.action.action_type is ActionType.REST
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids", [(), ("first_key_id", "second_key_id")])
+async def test_decide_retries_an_unresolved_fetch_without_exposing_remote_items(container, ids: tuple[str, ...]) -> None:
+    env = EnvironmentSystem()
+    for entity_id in ids:
+        env.register_entity(WorldEntity(entity_id, "钥匙", WorldEntityType.ITEM, presence_ref="gate"))
+    env.register_entity(WorldEntity("bound_bag_id", "布袋", WorldEntityType.ITEM, presence_ref="gate"))
+    packet = _make_packet(reachable_location_ids=["gate"], location_views={"gate": LocationView(name="大门")})
+    packet.spatial.visible_npcs["runner"] = PerceivedNpc(NpcIdentity("信使"))
+    engine = DecisionEngine(container.llm_router, all_live_entities=env.all_live_entities)
+    order = {
+        "act": True,
+        "selected_index": next(i for i, choice in enumerate(_ACTION_SPACE) if choice.action_type is ActionType.ERRAND),
+        "action_description": "我请信使去大门取回物品",
+        "item_id": "model_supplied_id", "errand_item_id": "model_supplied_id",
+        "item_task": "deliver", "errand_item_task": "deliver",
+        "errand_destination_index": 1,
+        "errand_npc_index": 1,
+    }
+    seen = _capture_calls(engine, [
+        json.dumps({**order, "errand_tasks": [{"type": "fetch", "fetch_item_name": name,
+                                              "item_id": "forged", "person_index": 99}]}, ensure_ascii=False)
+        for name in ("钥匙", "布袋")
+    ])
+
+    result = await engine.decide(personality=_make_personality(), packet=packet)
+
+    assert result.status is DecisionStatus.ACTED
+    assert result.action.intent.errand.tasks[0].type is ErrandTaskType.FETCH
+    assert result.action.intent.errand.tasks[0].item_id == "bound_bag_id"
+    first, retry = seen
+    assert "布袋" not in first[-1].content
+    assert "目的地和物品名称" in retry[-1].content
+    assert all(eid not in msg.content for msg in retry for eid in (*ids, "bound_bag_id"))
+
+
+@pytest.mark.asyncio
 async def test_a_rejected_answer_is_retried_with_the_constraint_it_broke(container) -> None:
     """Resent unchanged, the model makes the same rejected choice again and the beat is lost.
     The retry keeps the first prompt as its prefix (so it stays cached), then the first answer,
@@ -1107,12 +1173,11 @@ def test_only_things_in_hand_can_be_handed_over(main_engine) -> None:
 
 
 def test_spoken_words_follow_action_description_in_schema(main_engine) -> None:
-    """The words said are what the step comes to in speech: written after the step, so they carry
-    it out instead of the step being summed up to fit them (§5b)."""
+    """Task parameters ground the description; a direct message then carries out that description."""
     prompt = _decision_prompt(main_engine, _make_personality(), _make_packet(), candidates=[])
     described = prompt.index('"action_description"')
     assert described < prompt.index('"message_content"')
-    assert described < prompt.index('"errand_message"')
+    assert prompt.index('"errand_tasks"') < described
 
 
 

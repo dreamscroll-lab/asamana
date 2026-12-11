@@ -26,6 +26,7 @@ from engine.executors.base import ActionExecutionState, ActionExecutor
 from engine.execution_processor import ExecutionProcessor
 from engine.executors.registry import ActionExecutorRegistry
 from engine.message_system import MessageSystem
+from engine.assembly import build_runtime
 from engine.runtime import NarrativeRuntime
 from engine.scheduler import AgentScheduler
 from providers.trace.in_memory import InMemoryTraceSink
@@ -114,6 +115,7 @@ def _build_runtime(
     world_id: str,
     registry: "ActionExecutorRegistry | None" = None,
     trace_sink=None,
+    agents: dict[str, Agent] | None = None,
 ) -> tuple[NarrativeRuntime, EnvironmentSystem, MessageSystem]:
     environment = EnvironmentSystem(TiledWorldConfig(template="changan_iso"))
     message_system = MessageSystem(
@@ -128,7 +130,8 @@ def _build_runtime(
             container.llm_router, LiveWorldDirectory.from_agents({}, environment),
         )
     narrative_editor_settings = NarrativeEditorSettings(check_interval=2, max_injections_per_window=1)
-    runtime = NarrativeRuntime(
+    runtime = build_runtime(
+        agents=agents if agents is not None else {},
         world_id=world_id,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=60)),
         scheduler=AgentScheduler(),
@@ -159,7 +162,8 @@ async def test_a_step_hands_agents_a_named_body_not_a_bare_id(container) -> None
     from core.interfaces.llm import LLMScene
 
     world_id = "world-npc"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     # Use a location that really exists on the map: spawn_npc requires a real place (see its
     # docstring), place_agent doesn't. The difference is intentional: test scaffolding may stand a
     # person in a place that doesn't exist, but a body that walks and can be sent on errands may
@@ -176,7 +180,8 @@ async def test_a_step_hands_agents_a_named_body_not_a_bare_id(container) -> None
     )]
     _set_work_decision(container)
 
-    await runtime.run_step(agents)
+    runtime_agents.update((agent.agent_id, agent) for agent in agents)
+    await runtime.run_step()
 
     # Read the decision prompt itself rather than assembling a perception packet again: that
     # would only test the assembly function, not whether the full step calls it, and a missed call
@@ -198,7 +203,8 @@ async def test_a_step_hands_agents_a_named_body_not_a_bare_id(container) -> None
 async def test_narrative_runtime_runs_one_step_and_persists_contract_state(container) -> None:
     published = tap(container.event_bus)
     world_id = "world-1"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     environment.place_agent(agent_id="agent-1", location_id="palace")
     environment.place_agent(agent_id="agent-2", location_id="palace")
 
@@ -208,7 +214,8 @@ async def test_narrative_runtime_runs_one_step_and_persists_contract_state(conta
     ]
     _set_work_decision(container)
 
-    result = await runtime.run_step(agents)
+    runtime_agents.update((agent.agent_id, agent) for agent in agents)
+    result = await runtime.run_step()
     event = published()[0]
     snapshot = await container.snapshot.load(world_id, 1)
     main_state = agent_state_from_record(snapshot.state.agents["agent-1"])
@@ -272,7 +279,9 @@ async def test_runtime_fallback_move_updates_environment_and_agent_location(cont
     directory = LiveWorldDirectory.from_agents({}, environment)
     registry = build_default_registry(container.llm_router, directory)
     broadcast_channel = BroadcastChannel()
-    runtime = NarrativeRuntime(
+    runtime_agents: dict[str, Agent] = {}
+    runtime = build_runtime(
+        agents=runtime_agents,
         world_id=world_id,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=60)),
         scheduler=AgentScheduler(),
@@ -324,7 +333,8 @@ async def test_runtime_fallback_move_updates_environment_and_agent_location(cont
 
     agent.plan_step = plan_move
 
-    result = await runtime.run_step([agent])
+    runtime_agents[agent.agent_id] = agent
+    result = await runtime.run_step()
     snapshot = await container.snapshot.load(world_id, 1)
 
     # action_summaries use outcome (the 3p bystander channel: who, where, what, result). Empty
@@ -399,7 +409,8 @@ async def test_runtime_interrupts_executor_owned_action(container) -> None:
     directory = LiveWorldDirectory.from_agents({}, environment)
     registry = build_default_registry(container.llm_router, directory)
     broadcast_channel = BroadcastChannel()
-    runtime = NarrativeRuntime(
+    runtime = build_runtime(
+        agents={},
         world_id=world_id,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=60)),
         scheduler=AgentScheduler(),
@@ -483,7 +494,8 @@ async def test_multi_step_action_defers_redecision_to_settle_step(container) -> 
     registry = build_default_registry(
         container.llm_router, LiveWorldDirectory.from_agents({}, EnvironmentSystem(TiledWorldConfig(template="changan_iso")))
     )
-    runtime, environment, _ = _build_runtime(container, world_id=world_id, registry=registry)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, registry=registry, agents=runtime_agents)
     environment.place_agent(agent_id="agent-1", location_id="palace")
     agent = _build_agent(
         container, world_id=world_id, agent_id="agent-1", name="Li Shimin", is_main_character=True
@@ -493,17 +505,18 @@ async def test_multi_step_action_defers_redecision_to_settle_step(container) -> 
         '{"selected_index": 3, "action_description": "批阅文书", "estimated_hours": 2}'
     )
 
-    s1 = await runtime.run_step([agent])
+    runtime_agents[agent.agent_id] = agent
+    s1 = await runtime.run_step()
     assert "agent-1" in s1.scheduled_agent_ids
     st1 = agent_state_from_record((await container.snapshot.load(world_id, 1)).state.agents["agent-1"])
     assert st1.action_status == ActionStatus.IN_PROGRESS.value  # multi-step started
 
-    s2 = await runtime.run_step([agent])
+    s2 = await runtime.run_step()
     assert "agent-1" not in s2.scheduled_agent_ids  # final tick completes, but no re-decision
     st2 = agent_state_from_record((await container.snapshot.load(world_id, 2)).state.agents["agent-1"])
     assert st2.action_status != ActionStatus.IN_PROGRESS.value  # action actually completed
 
-    s3 = await runtime.run_step([agent])
+    s3 = await runtime.run_step()
     assert "agent-1" in s3.scheduled_agent_ids  # settle step passed → back in the loop
 
 
@@ -519,7 +532,8 @@ async def test_interrupted_agent_re_decides_in_the_same_step(container) -> None:
     from core.interfaces.llm import LLMScene
 
     world_id = "world-interrupt-redecide"
-    runtime, environment, message_system = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, message_system = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     environment.place_agent(agent_id="agent-1", location_id="palace")
     environment.place_agent(agent_id="agent-2", location_id="palace")
     agent = _build_agent(container, world_id=world_id, agent_id="agent-1",
@@ -530,7 +544,8 @@ async def test_interrupted_agent_re_decides_in_the_same_step(container) -> None:
     container.llm_router.get(LLMScene.AGENT_DECISION_MAIN).fixed_response = (
         '{"selected_index": 3, "action_description": "批阅文书", "estimated_hours": 6}'
     )
-    s1 = await runtime.run_step([agent, other])
+    runtime_agents.update({agent.agent_id: agent, other.agent_id: other})
+    s1 = await runtime.run_step()
     assert "agent-1" in s1.scheduled_agent_ids
     assert agent.personality.state.action_status == ActionStatus.IN_PROGRESS
 
@@ -552,7 +567,7 @@ async def test_interrupted_agent_re_decides_in_the_same_step(container) -> None:
     agent.evaluate_interrupt = _always_stop  # type: ignore[method-assign]
     torn = runtime._executor_registry.get_active_for_agent("agent-1").execution_id
 
-    s2 = await runtime.run_step([agent, other])
+    s2 = await runtime.run_step()
 
     assert weighed                                   # interrupt weighing did happen
     still = runtime._executor_registry.get_active_for_agent("agent-1")
@@ -574,7 +589,8 @@ async def test_a_multi_step_action_is_marked_at_its_opening_only(container) -> N
     world_id = "world-span-mark"
     sink = InMemoryTraceSink()
     container.llm_router._trace_sink = sink  # noqa: SLF001
-    runtime, environment, _ms = _build_runtime(container, world_id=world_id, trace_sink=sink)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ms = _build_runtime(container, world_id=world_id, trace_sink=sink, agents=runtime_agents)
     environment.place_agent(agent_id="agent-1", location_id="palace")
     agent = _build_agent(container, world_id=world_id, agent_id="agent-1",
                          name="Li Shimin", is_main_character=True)
@@ -583,14 +599,15 @@ async def test_a_multi_step_action_is_marked_at_its_opening_only(container) -> N
     container.llm_router.get(LLMScene.AGENT_DECISION_MAIN).fixed_response = (
         '{"selected_index": 3, "action_description": "批阅文书", "estimated_hours": 6}'
     )
-    await runtime.run_step([agent])
+    runtime_agents[agent.agent_id] = agent
+    await runtime.run_step()
 
     dec = next(c for c in sink.llm_calls if c.stage == Stage.DECISION.value and c.step == 1)
     exec_state = runtime._executor_registry.get_active_for_agent("agent-1")  # noqa: SLF001
     assert dec.extra["verdict"] == "executed"
     assert dec.extra["spans_steps"] == exec_state.remaining_steps + 1
 
-    await runtime.run_step([agent])   # the continuation step: no new decision, so no new span mark
+    await runtime.run_step()   # the continuation step: no new decision, so no new span mark
     assert not [c for c in sink.llm_calls
                 if c.stage == Stage.DECISION.value and c.step == 2]
 
@@ -599,7 +616,8 @@ async def test_a_multi_step_action_is_marked_at_its_opening_only(container) -> N
 async def test_narrative_runtime_delivers_targeted_messages_without_llm_event_approval(container) -> None:
     published = tap(container.event_bus)
     world_id = "world-1"
-    runtime, environment, message_system = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, message_system = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     environment.place_agent(agent_id="agent-1", location_id="palace")
     environment.place_agent(agent_id="agent-2", location_id="palace")
 
@@ -622,11 +640,12 @@ async def test_narrative_runtime_delivers_targeted_messages_without_llm_event_ap
         )
     )
 
-    first_step = await runtime.run_step(agents)
+    runtime_agents.update((agent.agent_id, agent) for agent in agents)
+    first_step = await runtime.run_step()
     assert first_step.injection_summaries == []
     assert published()[0]["step"] == 1
 
-    second_step = await runtime.run_step(agents)
+    second_step = await runtime.run_step()
     second_event = published()[0]
     second_snapshot = await container.snapshot.load(world_id, 2)
     main_state = agent_state_from_record(second_snapshot.state.agents["agent-1"])
@@ -688,7 +707,9 @@ async def test_talk_to_active_agent_is_rejected_without_double_booking(container
         container.message_provider, world_id=world_id
     )
     broadcast_channel = BroadcastChannel()
-    runtime = NarrativeRuntime(
+    runtime_agents: dict[str, Agent] = {}
+    runtime = build_runtime(
+        agents=runtime_agents,
         world_id=world_id,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=60)),
         scheduler=AgentScheduler(),
@@ -741,7 +762,8 @@ async def test_talk_to_active_agent_is_rejected_without_double_booking(container
     fixed_llm = SequentialMockLLM([talk_response] * 20)
     agent_a.decision_engine._llm_router = LLMRouter({scene: fixed_llm for scene in LLMScene})  # noqa: SLF001
 
-    await runtime.run_step([agent_a, agent_b])
+    runtime_agents.update({agent_a.agent_id: agent_a, agent_b.agent_id: agent_b})
+    await runtime.run_step()
 
     # agent-a's TALK must have failed (target was busy).
     actions = await container.snapshot.load_latest(world_id)
@@ -768,7 +790,8 @@ def _arb_runtime(container, world_id, agents_dict, environment, *, trace_sink=No
     registry = build_default_registry(container.llm_router, directory, seconds_per_step=3600)
     ms = MessageSystem(container.message_provider, world_id=world_id)
     bc = BroadcastChannel()
-    return NarrativeRuntime(
+    return build_runtime(
+        agents=agents_dict,
         world_id=world_id,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=3600)),
         scheduler=AgentScheduler(),
@@ -2004,7 +2027,7 @@ async def test_duration1_talk_completes_both_same_step(container, caplog) -> Non
     b.plan_step = plan_b
 
     with caplog.at_level(logging.INFO):
-        await rt.run_step([a, b])
+        await rt.run_step()
 
     # Same-step completion: the registry is empty this step and both sides are done (not
     # IN_PROGRESS).
@@ -2044,7 +2067,7 @@ async def test_duration2_talk_still_spans_two_steps(container) -> None:
     a.plan_step = plan_a
     b.plan_step = plan_b
 
-    await rt.run_step([a, b])
+    await rt.run_step()
     # step 1: still in progress (not caught by the same-step completion pass).
     assert len(rt._executor_registry.all_active()) == 1  # noqa: SLF001
     assert a.personality.state.action_status == ActionStatus.IN_PROGRESS
@@ -2053,7 +2076,7 @@ async def test_duration2_talk_still_spans_two_steps(container) -> None:
     # step 2: the initiator is mid-action and doesn't re-decide (plan_a must not be called again); a
     # normal tick completes it.
     a.plan_step = plan_a  # would restart the TALK; the scheduler must skip him
-    await rt.run_step([a, b])
+    await rt.run_step()
     assert rt._executor_registry.all_active() == []  # noqa: SLF001
 
 
@@ -2078,7 +2101,7 @@ async def test_duration1_record_shows_completion_not_opening_marker(container) -
 
     a.plan_step = plan_a
 
-    await rt.run_step([a])
+    await rt.run_step()
     snapshot = await container.snapshot.load(world_id, 1)
     recs = [r for r in beats(snapshot) if r["agent_id"] == "agent-a"]
     # Exactly one record (not "opening marker + completion").
@@ -2114,7 +2137,7 @@ async def test_decision_monologue_reaches_record_and_survives_d1_fold(container)
 
     a.plan_step = plan_a
 
-    await rt.run_step([a])
+    await rt.run_step()
     snapshot = await container.snapshot.load(world_id, 1)
     rec = next(r for r in beats(snapshot) if r["agent_id"] == "agent-a")
     assert rec["inner_monologue"] == "父皇明日要问，我今夜须把奏疏理清。"
@@ -2150,7 +2173,7 @@ async def test_conscripted_participant_record_carries_no_monologue(container) ->
     a.plan_step = plan_a
     b.plan_step = plan_b
 
-    await rt.run_step([a, b])
+    await rt.run_step()
     snapshot = await container.snapshot.load(world_id, 1)
     by_agent = {r["agent_id"]: r for r in beats(snapshot)}
     assert by_agent["agent-a"]["inner_monologue"] == "他若肯让步，今夜便无须动刀。"
@@ -2388,9 +2411,11 @@ async def test_snapshot_save_failure_does_not_kill_run(container) -> None:
     """A failed end-of-step snapshot write (Rule 6) logs an error and continues; the run must not
     stop."""
     world_id = "world-snapshot-crash"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     environment.place_agent(agent_id="agent-1", location_id="palace")
     agents = [_build_agent(container, world_id=world_id, agent_id="agent-1", name="李世民", is_main_character=True)]
+    agents[0].created_step = 1
     _set_work_decision(container)
 
     class _FailingSnapshot:
@@ -2399,8 +2424,14 @@ async def test_snapshot_save_failure_does_not_kill_run(container) -> None:
 
     runtime._snapshot_provider = _FailingSnapshot()  # noqa: SLF001
 
-    results = await runtime.run(agents, total_steps=2)
+    runtime_agents.update((agent.agent_id, agent) for agent in agents)
+    results = await runtime.run(total_steps=2)
     assert len(results) == 2  # both steps completed; neither was killed by the snapshot failure
+
+    runtime._snapshot_provider = container.snapshot
+    await runtime.run(total_steps=1)
+    committed = await container.snapshot.load(world_id, 3)
+    assert committed.state.agents["agent-1"]["created_step"] == 3
 
 
 # ---------------------------------------------------------------------------
@@ -2745,7 +2776,8 @@ async def test_multistep_move_emits_transit_contract_in_the_snapshot(container) 
     """
     published = tap(container.event_bus)
     world_id = "world-transit"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     for entity_id, name, links in (
         ("near_gate", "近门", {"far_gate": 2 * 3600}),
         ("far_gate", "远门", {"near_gate": 2 * 3600}),
@@ -2780,7 +2812,8 @@ async def test_multistep_move_emits_transit_contract_in_the_snapshot(container) 
     agent.plan_step = plan_move
 
     # Step 1: the move starts; the agent is still traveling → transit present.
-    await runtime.run_step([agent])
+    runtime_agents[agent.agent_id] = agent
+    await runtime.run_step()
     event = published()[0]
     transit = event["snapshot"].state.agents["agent-1"].get("transit")
     assert transit is not None, "in-transit agent must carry the transit contract"
@@ -2792,7 +2825,7 @@ async def test_multistep_move_emits_transit_contract_in_the_snapshot(container) 
 
     # Step 2: arrival — no more transit, landed at the destination.
     agent.plan_step = plan_move  # ignored while the executor owns the agent
-    await runtime.run_step([agent])
+    await runtime.run_step()
     snapshot2 = published()[0]["snapshot"]
     assert snapshot2.state.agents["agent-1"].get("transit") is None
     # The route walked rides the beat the MOVE ended on.
@@ -2800,7 +2833,7 @@ async def test_multistep_move_emits_transit_contract_in_the_snapshot(container) 
     assert closing["route"]["path"] == ["near_gate", "far_gate"]
     assert environment.get_body_location("agent-1") == "far_gate"
     # The step after landing carries no trip at all.
-    await runtime.run_step([agent])
+    await runtime.run_step()
     assert all(e.get("route") is None for e in published()[0]["snapshot"].events_of("action"))
 
 
@@ -2810,7 +2843,8 @@ async def test_the_one_carried_rides_the_same_transit_as_the_one_carrying_him(co
     it the renderer could not walk him beside the one taking him."""
     published = tap(container.event_bus)
     world_id = "world-carry-transit"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     for entity_id, name, links in (
         ("near_gate", "近门", {"far_gate": 2 * 3600}),
         ("far_gate", "远门", {"near_gate": 2 * 3600}),
@@ -2855,7 +2889,8 @@ async def test_the_one_carried_rides_the_same_transit_as_the_one_carrying_him(co
     carrier.plan_step = plan_carry
     carried.plan_step = plan_nothing
 
-    await runtime.run_step([carrier, carried])
+    runtime_agents.update({carrier.agent_id: carrier, carried.agent_id: carried})
+    await runtime.run_step()
     agents = published()[0]["snapshot"].state.agents
     assert environment.get_body_location("agent-2") == environment.get_body_location("agent-1")
     assert agents["agent-1"].get("transit") is not None
@@ -2872,7 +2907,8 @@ async def test_a_trip_crossed_within_one_step_carries_its_route_on_its_move(cont
     the MOVE's route gives the renderer the waypoints the engine reported him passing."""
     published = tap(container.event_bus)
     world_id = "world-arrival"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     for entity_id, links in (
         ("gate", {"yard": 600}),
         ("yard", {"gate": 600, "hall": 600}),
@@ -2903,7 +2939,8 @@ async def test_a_trip_crossed_within_one_step_carries_its_route_on_its_move(cont
         )
 
     agent.plan_step = plan_move
-    await runtime.run_step([agent])
+    runtime_agents[agent.agent_id] = agent
+    await runtime.run_step()
     snapshot = published()[0]["snapshot"]
     assert snapshot.state.agents["agent-1"].get("transit") is None
     (move,) = snapshot.events_of("action")
@@ -3224,7 +3261,8 @@ async def test_adjudication_failure_never_reaches_the_observer(container, caplog
     from core.interfaces.llm import LLMScene
 
     world_id = "world-adj-fail"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     environment.place_agent(agent_id="agent-1", location_id="palace")
     agents = [
         _build_agent(container, world_id=world_id, agent_id="agent-1",
@@ -3237,8 +3275,9 @@ async def test_adjudication_failure_never_reaches_the_observer(container, caplog
     container.llm_router.get(LLMScene.AGENT_ACTION_NARRATION).fixed_response = "not json at all"
 
     import logging
+    runtime_agents.update((agent.agent_id, agent) for agent in agents)
     with caplog.at_level(logging.WARNING, logger="engine.runtime"):
-        result = await runtime.run_step(agents)
+        result = await runtime.run_step()
     event = published()[0]
     snapshot = await container.snapshot.load(world_id, 1)
 
@@ -3266,7 +3305,8 @@ async def test_executor_crash_on_a_born_zero_act_never_reaches_the_observer(
     the observer stream either."""
     published = tap(container.event_bus)
     world_id = "world-exec-crash"
-    runtime, environment, _ = _build_runtime(container, world_id=world_id)
+    runtime_agents: dict[str, Agent] = {}
+    runtime, environment, _ = _build_runtime(container, world_id=world_id, agents=runtime_agents)
     environment.place_agent(agent_id="agent-1", location_id="palace")
     agents = [
         _build_agent(container, world_id=world_id, agent_id="agent-1",
@@ -3280,8 +3320,9 @@ async def test_executor_crash_on_a_born_zero_act_never_reaches_the_observer(
     monkeypatch.setattr(runtime._executor_registry.get_executor(ActionType.WORK), "complete", crash)
 
     import logging
+    runtime_agents.update((agent.agent_id, agent) for agent in agents)
     with caplog.at_level(logging.WARNING, logger="engine.runtime"):
-        result = await runtime.run_step(agents)
+        result = await runtime.run_step()
     event = published()[0]
 
     assert event["snapshot"].events_of("action") == []
@@ -3383,7 +3424,9 @@ async def test_setting_out_moves_the_anchor_with_the_body(container) -> None:
     message_system = MessageSystem(container.message_provider, world_id=world_id)
     directory = LiveWorldDirectory.from_agents({}, environment)
     broadcast_channel = BroadcastChannel()
-    runtime = NarrativeRuntime(
+    runtime_agents: dict[str, Agent] = {}
+    runtime = build_runtime(
+        agents=runtime_agents,
         world_id=world_id,
         clock=GlobalClock(WorldTimeConfig(start_hour=6, seconds_per_step=seconds_per_step)),
         scheduler=AgentScheduler(),
@@ -3420,7 +3463,8 @@ async def test_setting_out_moves_the_anchor_with_the_body(container) -> None:
         )
 
     agent.plan_step = plan_move
-    await runtime.run_step([agent])
+    runtime_agents[agent.agent_id] = agent
+    await runtime.run_step()
 
     where = environment.get_body_location(agent.agent_id)
     assert where == "xuanwu_gate", "两步的路，第一拍应当停在途经的玄武门"
@@ -3682,7 +3726,7 @@ async def test_a_finished_run_leaves_the_event_being_generated_alone(container) 
     inflight = asyncio.create_task(asyncio.sleep(0.05))
     runtime._narrative_editor._inflight = inflight
 
-    await runtime.run([], total_steps=1)
+    await runtime.run(total_steps=1)
     assert runtime._narrative_editor._inflight is inflight, "run 收尾丢掉了在途生成"
 
     await runtime.aclose()

@@ -5,7 +5,10 @@ from unittest.mock import patch
 
 import pytest
 
-from core.interfaces.action import ActionResult, ActionTarget, ActionType, AgentAction, EntityStateChange, ErrandOrder, Ref
+from core.interfaces.action import (
+    ActionResult, ActionTarget, ActionType, AgentAction, EntityStateChange, ErrandOrder,
+    ErrandTask, ErrandTaskType, Ref,
+)
 from core.interfaces.entity import EntityPresence, WorldEntity, WorldEntityType
 from engine.executors.base import ActionExecutionState, ActionExecutor
 from tests.unit.test_runtime_smoke import _build_runtime
@@ -23,18 +26,18 @@ async def test_concurrent_step_is_rejected_without_releasing_first_step(containe
         return object()
 
     with patch.object(runtime, "_run_step", side_effect=blocked_step) as run_step:
-        first = asyncio.create_task(runtime.run_step([]))
+        first = asyncio.create_task(runtime.run_step())
         await entered.wait()
         try:
             with pytest.raises(ValueError, match="step in progress"):
-                await runtime.run_step([])
+                await runtime.run_step()
             assert runtime.step_in_progress
             assert run_step.call_count == 1
         finally:
             release.set()
             await first
         assert not runtime.step_in_progress
-        await runtime.run_step([])
+        await runtime.run_step()
         assert run_step.call_count == 2
 
 
@@ -43,7 +46,7 @@ async def test_failed_step_releases_reentry_guard(container) -> None:
     runtime, _, _ = _build_runtime(container, world_id="step-error")
     with patch.object(runtime, "_run_step", side_effect=RuntimeError("failed")):
         with pytest.raises(RuntimeError, match="failed"):
-            await runtime.run_step([])
+            await runtime.run_step()
     assert not runtime.step_in_progress
 
 
@@ -96,11 +99,28 @@ async def test_shared_item_adjudication_reads_previous_landing(container, second
         target=ActionTarget(acts_on=[Ref.entity("letter")]) if kind is ActionType.PHYSICAL else ActionTarget(),
     ) for doer, kind in [("first", ActionType.PHYSICAL), ("second", second_type)]]
     if second_type is ActionType.ERRAND:
-        states[1].extra["errand_order"] = ErrandOrder(npc_id="bearer", destination_id="hall", item_id="letter")
+        states[1].extra["errand_order"] = ErrandOrder("bearer", "hall", tasks=(
+            ErrandTask(ErrandTaskType.DELIVER, item_id="letter"),
+        ))
 
     await runtime._processor.finalize_executions_batch(states, {}, step=1)
 
     assert reads == [("first", "second"), ("second", "first")]
+
+
+def test_only_delivery_items_are_claimed_on_the_assignment_step(container) -> None:
+    runtime, _, _ = _build_runtime(container, world_id="fetch-conflict")
+    state = ActionExecutionState.create(
+        action_type=ActionType.ERRAND, initiator_id="sender", participant_ids=["sender"],
+        purpose="fetch letter", started_step=1, estimated_steps=1, opening_outcome="",
+        target=ActionTarget(acts_on=[Ref.npc("bearer")]),
+    )
+    state.extra["errand_order"] = ErrandOrder("bearer", "hall", tasks=(
+        ErrandTask(ErrandTaskType.FETCH, item_id="letter", fetch_item_name="Letter"),
+        ErrandTask(ErrandTaskType.DELIVER, item_id="box"),
+        ErrandTask(ErrandTaskType.DELIVER, item_id="book"),
+    ))
+    assert runtime._processor._execution_item_keys(state) == {"box", "book"}
 
 
 @pytest.mark.asyncio

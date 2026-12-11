@@ -12,7 +12,7 @@ from core.action_duration import action_duration_steps, travel_duration_steps
 from core.prompts import person_referent
 from core.interfaces.actor import (
     IDLE_OPERATION, ActorAction, ActorAnswerRejected, ActorDecision, ActorDecisionSummary, ActorIntent,
-    ActorOperation, ActorOperationCapability, ActorOperations,
+    ActorOperation, ActorOperationCapability, ActorOperations, ActorSummaryValue,
 )
 
 if TYPE_CHECKING:
@@ -105,12 +105,24 @@ def actor_decision_beat(decision: ActorDecision, packet: "PerceptionPacket") -> 
         "expected_outcome": action.expected_outcome,
         "targets": targets,
     }
-    if words := action.message_content or action.errand_message:
-        beat["message_content"] = words
+    if action.message_content:
+        beat["message_content"] = action.message_content
     if action.action_type is ActionType.SEND_MESSAGE:
         beat["anonymous"] = action.anonymous
     if action.item_name:
         beat["item_name"] = action.item_name
+    if action.errand_tasks:
+        tasks = []
+        for task in action.errand_tasks:
+            shown = task.parameters()
+            if task.person_id:
+                del shown["person_id"]
+                shown["person"] = names["person"].get(task.person_id, "某人")
+            if task.item_id:
+                del shown["item_id"]
+                shown["item"] = names["entity"].get(task.item_id, "某物")
+            tasks.append(shown)
+        beat["errand_tasks"] = tasks
     return beat
 
 
@@ -156,7 +168,10 @@ def build_actor_operation(intent: ActorIntent, packet: "PerceptionPacket") -> Ac
         raise ActorAnswerRejected("operation_not_applicable")
     if not capability.available:
         raise ActorAnswerRejected(capability.reason or "operation_unavailable")
+    explicit_errand = operation is ActorOperation.ERRAND and params.destination_id and params.tasks
     for required in capability.required_parameters:
+        if required == "description" and explicit_errand:
+            continue
         value = intent.description if required == "description" else getattr(params, required)
         if value is None or not str(value).strip():
             raise ActorAnswerRejected(f"{required}_required")
@@ -176,16 +191,12 @@ def build_actor_operation(intent: ActorIntent, packet: "PerceptionPacket") -> Ac
     if operation is ActorOperation.TALK:
         return ActorAction(definition.action_type, description, person_ids=(target.id,))
     if operation is ActorOperation.ERRAND:
-        if params.recipient_id is not None and params.announce is True:
-            raise ActorAnswerRejected("errand_address_conflict")
         if params.destination_id is not None:
             destination = _target_name(Ref.place(params.destination_id), packet)
-            description = f"我打算向{name}指派任务：前往{destination}看看"
+            description = f"我打算向{name}指派任务，叫他前往{destination}"
         return ActorAction(
             definition.action_type, description, errand_npc_id=target.id,
-            errand_destination_id=params.destination_id, errand_item_id=params.item_id,
-            errand_recipient_id=params.recipient_id, errand_message=(params.message or "").strip(),
-            errand_announce=params.announce is True,
+            errand_destination_id=params.destination_id, errand_tasks=params.tasks or (),
         )
     targets = {
         "agent": {"physical_person_id": target.id},
@@ -213,18 +224,10 @@ def check_actor_operation(action: ActorAction, base: ActorAction, intent: ActorI
     elif base.action_type is ActionType.PHYSICAL:
         mutable.add("physical_recipient_id")
     elif intent.operation is ActorOperation.ERRAND:
-        for parameter, slot in {
-            "destination_id": "errand_destination_id",
-            "item_id": "errand_item_id", "recipient_id": "errand_recipient_id",
-            "message": "errand_message", "announce": "errand_announce",
-        }.items():
-            if getattr(intent.parameters, parameter) is None:
-                mutable.add(slot)
-    if action.action_type is ActionType.ERRAND:
-        if action.errand_recipient_id and action.errand_announce:
-            raise ActorAnswerRejected("errand_address_conflict")
-        # Words with neither a recipient nor an announcement are not refused: decision binding
-        # keeps them as the order's brief, the same rule as for an AI-driven character.
+        if intent.parameters.destination_id is None:
+            mutable.add("errand_destination_id")
+        if intent.parameters.tasks is None:
+            mutable.add("errand_tasks")
     for field in fields(ActorAction):
         if field.name not in mutable and getattr(action, field.name) != getattr(base, field.name):
             raise ActorAnswerRejected("operation_constraint_conflict")
@@ -238,16 +241,12 @@ def build_actor_decision_summary(
     action = decision.action
     if action is None:
         return ActorDecisionSummary(uuid.uuid4().hex, "", IDLE_OPERATION, ActionTarget(), 0)
-    params: dict[str, str | bool | list[str]] = {}
+    params: dict[str, ActorSummaryValue] = {}
     if action.errand_npc_id:
         # The order is not a relation of the act (it lands elsewhere, later): binding keeps it
         # out of the target, in ``ErrandOrder``.
         params["destination_id"] = action.errand_destination_id or ""
-        for name, value in (("item_id", action.errand_item_id), ("recipient_id", action.errand_recipient_id),
-                            ("message", action.errand_message)):
-            if value:
-                params[name] = value
-        params["announce"] = action.errand_announce
+        params["tasks"] = [task.parameters() for task in action.errand_tasks]
     if action.item_name:
         params["item_name"] = action.item_name
     if action.talk_topic:

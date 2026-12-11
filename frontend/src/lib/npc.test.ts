@@ -17,9 +17,11 @@ function npc(over: Spec = {}): NpcView {
   return {
     npc_id: "npc_x",
     public: {
+      entity_transfers: [],
       condition: over.condition ?? "", displaced: false,
       carrying: {},
     },
+    shared: { entity_transfers: [] },
     private: { outcome: over.outcome ?? "", ongoing: false, carrying: {} },
   };
 }
